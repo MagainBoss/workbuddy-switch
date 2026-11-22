@@ -28,6 +28,11 @@
 //!
 //! 事件 payload 不含账号 uid：CLI 的 key 归属由「429 请求时刻的进程快照」决定，WorkBuddy 由
 //! 触发当轮的登录态决定，因此必须在事件到达时归因，不能延后。
+//!
+//! VS Code 内的 CodeBuddy 插件也读同一份 `~/.codebuddy/settings.json`、同样会触发 `Stop`，但它的
+//! payload **没有** `last_assistant_message`（本机实测：只有 `session_id` / `transcript_path` /
+//! `model` / `client` 等字段），拿不到限额文案与恢复时刻。因此插件来源不在这里入账（这些行会被
+//! 正常消费并忽略），限流只能由 `limits.rs` 的插件日志扫描发现。
 
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
