@@ -410,9 +410,25 @@ fn windows_cn_cim_process_script() -> &'static str {
          ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.ExecutablePath }"
 }
 
+/// 便宜的本档位进程快照（一次 tasklist 覆盖两个映像名）；`None` = 查不了。
+#[cfg(target_os = "windows")]
+fn windows_cn_cheap_rows() -> Option<Vec<process::WindowsProcessRow>> {
+    let mut rows = Vec::new();
+    for image in ["CodeBuddy CN.exe", "CodeBuddy.exe"] {
+        rows.extend(process::windows_tasklist_image_rows_checked(image)?);
+    }
+    Some(rows)
+}
+
 #[cfg(target_os = "windows")]
 fn windows_cn_process_rows() -> Vec<process::WindowsProcessRow> {
     let self_pid = std::process::id();
+    // 便宜的「有没有在跑」判断放在 CIM 之前：没在跑就不必为取 exe 路径起 PowerShell
+    // （冷启动 0.5–1.5s）。切号每次关闭前都会走这个函数。
+    let cheap = windows_cn_cheap_rows();
+    if matches!(&cheap, Some(rows) if rows.is_empty()) {
+        return Vec::new();
+    }
     if let Some(stdout) = process::ps_output(windows_cn_cim_process_script(), 5) {
         let rows: Vec<_> = process::parse_windows_process_rows(&stdout)
             .into_iter()
@@ -422,10 +438,9 @@ fn windows_cn_process_rows() -> Vec<process::WindowsProcessRow> {
             return rows;
         }
     }
-    let mut rows = Vec::new();
-    rows.extend(process::windows_tasklist_image_rows("CodeBuddy CN.exe"));
-    rows.extend(process::windows_tasklist_image_rows("CodeBuddy.exe"));
-    rows.into_iter()
+    cheap
+        .unwrap_or_default()
+        .into_iter()
         .filter(|row| row.pid != self_pid && keep_windows_cn_row(row))
         .collect()
 }
@@ -972,7 +987,7 @@ fn close_codebuddy_cn_windows(timeout_secs: i64) -> Result<(), String> {
 
     let started = Instant::now();
     let timeout = Duration::from_secs(timeout_secs.max(1) as u64);
-    let graceful_budget = Duration::from_secs(8).min(timeout);
+    let graceful_budget = process::WINDOWS_GRACEFUL_CLOSE_WINDOW.min(timeout);
     let remaining = process::wait_windows_pids_gone(&pids, graceful_budget);
     if remaining.is_empty() {
         return Ok(());

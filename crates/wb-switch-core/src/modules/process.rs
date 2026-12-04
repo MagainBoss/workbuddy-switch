@@ -384,13 +384,21 @@ pub(crate) fn ps_output(script: &str, timeout_secs: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// 按映像名枚举进程，保留「查不了」与「没有进程」的区别。
+///
+/// `None` = tasklist 本身未启动或超时（无法判定），`Some(vec![])` = 确实没有命中。
+/// 调用方需要先做一次便宜的「有没有在跑」判断、再决定要不要起 PowerShell 时用它：
+/// 把失败当成「没有在跑」会让状态判断在 tasklist 抖动时误报。
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_tasklist_image_rows_checked(image: &str) -> Option<Vec<WindowsProcessRow>> {
+    let filter = format!("IMAGENAME eq {image}");
+    let out = run_cmd_timeout("tasklist", &["/FI", &filter, "/FO", "CSV", "/NH"], 5)?;
+    Some(parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout)))
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn windows_tasklist_image_rows(image: &str) -> Vec<WindowsProcessRow> {
-    let filter = format!("IMAGENAME eq {image}");
-    let Some(out) = run_cmd_timeout("tasklist", &["/FI", &filter, "/FO", "CSV", "/NH"], 5) else {
-        return Vec::new();
-    };
-    parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout))
+    windows_tasklist_image_rows_checked(image).unwrap_or_default()
 }
 
 /// 精确映像名收集本档位 WorkBuddy PID，排除本工具、自身 PID 与 crashpad。
@@ -407,15 +415,26 @@ fn windows_workbuddy_process_rows(variant: WbVariant) -> Vec<WindowsProcessRow> 
         .collect()
 }
 
+/// 关停 Electron 应用时的优雅窗口（`taskkill /T` 等价 WM_CLOSE 之后等多久再 `/F`）。
+///
+/// 实测 WorkBuddy / CodeBuddy 这类客户端要么 1s 内正常退出，要么「关窗进托盘」根本不
+/// 响应 WM_CLOSE；旧的 8s 前者纯属多等、后者是白等。3s 足够覆盖正常退出路径。
+pub(crate) const WINDOWS_GRACEFUL_CLOSE_WINDOW: Duration = Duration::from_secs(3);
+
+/// 一次 tasklist 取全量 PID 集合；`None` 表示本轮查询失败（无法判定）。
+///
+/// 不能用「按 PID 逐个查」：一次 `tasklist /FI "PID eq N"` 实测约 236ms，
+/// Electron 应用常态是一二十个同映像名进程，一轮轮询就是数秒——这是切号
+/// 「关闭 WorkBuddy / VS Code」阶段耗时的主要来源。
 #[cfg(target_os = "windows")]
-fn is_windows_pid_running(pid: u32) -> bool {
-    let filter = format!("PID eq {pid}");
-    match run_cmd_timeout("tasklist", &["/FI", &filter, "/FO", "CSV", "/NH"], 5) {
-        Some(out) => parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout))
-            .iter()
-            .any(|r| r.pid == pid),
-        None => true,
-    }
+fn windows_running_pid_snapshot() -> Option<Vec<u32>> {
+    let out = run_cmd_timeout("tasklist", &["/FO", "CSV", "/NH"], 5)?;
+    Some(
+        parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout))
+            .into_iter()
+            .map(|row| row.pid)
+            .collect(),
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -425,15 +444,20 @@ pub(crate) fn wait_windows_pids_gone(pids: &[u32], timeout: Duration) -> Vec<u32
     }
     let deadline = Instant::now() + timeout;
     loop {
-        let alive: Vec<u32> = pids
-            .iter()
-            .copied()
-            .filter(|pid| is_windows_pid_running(*pid))
-            .collect();
+        let alive: Vec<u32> = match windows_running_pid_snapshot() {
+            Some(running) => pids
+                .iter()
+                .copied()
+                .filter(|pid| running.contains(pid))
+                .collect(),
+            // 查询失败/超时：无法判定就按「仍存活」保守等待，不提前收尾。
+            None => pids.to_vec(),
+        };
         if alive.is_empty() || Instant::now() >= deadline {
             return alive;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // 单轮固定开销 = 一次 tasklist（实测约 0.4s），轮询间隔不必再等 500ms。
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -444,8 +468,30 @@ pub(crate) fn existing_windows_drives() -> Vec<char> {
         .collect()
 }
 
+/// 便宜的「本档位 WorkBuddy 是否在跑」预判。
+///
+/// `Some(false)` = 确认没有任何本档位进程；`Some(true)` = 有；
+/// `None` = tasklist 查不了（不能当成「没在跑」）。
+#[cfg(target_os = "windows")]
+fn windows_workbuddy_running_hint(variant: WbVariant) -> Option<bool> {
+    for exe in windows_exe_names(variant) {
+        let rows = windows_tasklist_image_rows_checked(&exe)?;
+        if !filter_windows_workbuddy_rows(&rows, variant).is_empty() {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 #[cfg(target_os = "windows")]
 fn windows_running_workbuddy_exe(variant: WbVariant) -> Option<PathBuf> {
+    // 没在跑就没人可问，直接跳过 PowerShell：每次新起 powershell.exe 冷启动
+    // 0.5–1.5s，这条路径在切号「启动」阶段被同步等待。tasklist 自己失败（None）
+    // 时仍走原探测，不把「查不了」当成「没在跑」。
+    if windows_workbuddy_running_hint(variant) == Some(false) {
+        return None;
+    }
+
     let names = variant.windows_image_names().join(",");
     let script = format!(
         "Get-Process -Name {names} -ErrorAction SilentlyContinue | \
@@ -1147,7 +1193,7 @@ fn close_workbuddy_windows(variant: WbVariant, timeout_secs: i64) -> Result<(), 
 
     let started = Instant::now();
     let timeout = Duration::from_secs(timeout_secs.max(1) as u64);
-    let graceful_budget = Duration::from_secs(8).min(timeout);
+    let graceful_budget = WINDOWS_GRACEFUL_CLOSE_WINDOW.min(timeout);
     let remaining = wait_windows_pids_gone(&pids, graceful_budget);
     if remaining.is_empty() {
         return Ok(());
@@ -1448,6 +1494,32 @@ mod tests {
 ";
         let kept = filter_windows_workbuddy_rows(&parse_tasklist_csv(csv), WbVariant::Cn);
         assert!(kept.is_empty());
+    }
+
+    /// 存活判定改成「每轮一次全量 tasklist」后仍需满足两条：
+    /// 仍存活的 PID 报 alive（不能提前收尾），已退出的 PID 收敛为空。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn wait_windows_pids_gone_distinguishes_alive_and_exited() {
+        let me = std::process::id();
+        assert_eq!(
+            wait_windows_pids_gone(&[me], Duration::from_millis(300)),
+            vec![me],
+            "自身进程必须被判为仍存活"
+        );
+
+        let mut child = cmd_builder("cmd")
+            .args(["/C", "exit", "0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("启动 cmd 失败");
+        let pid = child.id();
+        let _ = child.wait();
+        assert!(
+            wait_windows_pids_gone(&[pid], Duration::from_secs(3)).is_empty(),
+            "已退出并被回收的 PID 必须收敛为空"
+        );
     }
 
     #[test]
