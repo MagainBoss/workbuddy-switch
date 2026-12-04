@@ -281,6 +281,12 @@ fn windows_code_cim_process_script() -> &'static str {
 #[cfg(target_os = "windows")]
 fn windows_code_process_rows() -> Vec<process::WindowsProcessRow> {
     let self_pid = std::process::id();
+    // 便宜的「有没有在跑」判断放在 CIM 之前：没在跑就不必为「取主进程 exe 路径」
+    // 起一次 PowerShell（冷启动 0.5–1.5s）。关闭、状态、重开都走这个函数。
+    let cheap = process::windows_tasklist_image_rows_checked("Code.exe");
+    if matches!(&cheap, Some(rows) if rows.is_empty()) {
+        return Vec::new();
+    }
     if let Some(stdout) = process::ps_output(windows_code_cim_process_script(), 5) {
         let rows: Vec<_> = process::parse_windows_process_rows(&stdout)
             .into_iter()
@@ -290,7 +296,9 @@ fn windows_code_process_rows() -> Vec<process::WindowsProcessRow> {
             return rows;
         }
     }
-    process::windows_tasklist_image_rows("Code.exe")
+    // CIM 失败时复用上面那次 tasklist 的结果，不再重复扫描一次全表。
+    cheap
+        .unwrap_or_default()
         .into_iter()
         .filter(|row| row.pid != self_pid && keep_windows_code_row(row))
         .collect()
