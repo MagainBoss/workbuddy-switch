@@ -4,18 +4,22 @@
 //! 两条通路合并（`get_rate_limits()`）：
 //! - **hook 通路**（`rate_limit_events.rs`）：CLI 与 WorkBuddy 两档位的 `Stop` / `FinalStop`
 //!   payload 里直接带限额文案与模型，实时归因、秒级可见；这些来源已接 hook 时不扫日志。
-//! - **日志扫描**（本模块）：两个 CodeBuddy IDE 只走这条（受 `scanIdeLogs` 开关约束）；CLI /
-//!   WorkBuddy 只在**该处没接上 hook**（未安装 / 条目被删 / 配置写坏）时按来源逐个回退。
-//!   扫描按 5 分钟节流并缓存，`scannedAt` 是最近一次真实扫描的时刻。
+//! - **日志扫描**（本模块）：两个 CodeBuddy IDE 与 VS Code 内的 CodeBuddy 插件只走这条
+//!   （受 `scanIdeLogs` 开关约束）；CLI / WorkBuddy 只在**该处没接上 hook**（未安装 / 条目被删 /
+//!   配置写坏）时按来源逐个回退。扫描按 5 分钟节流并缓存，`scannedAt` 是最近一次真实扫描的时刻。
 //!
-//! 扫描范围逐来源判定：**客户端数据根不存在**（本机没装）的来源既不安装 hook 也不扫日志。
+//! 插件为什么不能走 hook：插件的 `Stop` payload **不含** `last_assistant_message`（本机实测
+//! 只有 `session_id` / `transcript_path` / `model` / `client` 等字段），限额文案只落在它自己的
+//! 业务日志里 —— 与 IDE 同样只有日志一条数据源。
+//!
+//! 扫描范围逐来源判定：**客户端数据根 / 日志根不存在**（本机没装）的来源既不安装 hook 也不扫日志。
 //!
 //! 不新增任何网络请求，也不解析客户端 UI 文案。日志窗口固定为最近 2 天（WorkBuddy 两档位
-//! 与 CLI 是最近 2 个日期目录，两个 IDE 按文件 mtime 收窗）；重置时刻直接采用日志原文 / payload
-//! 原文给出的官方值，不自建限流窗口模型。
+//! 与 CLI 是最近 2 个日期目录，两个 IDE 与插件按文件 mtime 收窗）；重置时刻直接采用日志原文 /
+//! payload 原文给出的官方值，不自建限流窗口模型。
 //!
-//! 五个来源各扫一遍（PRD D1：插件宿主共享根 `CodeBuddyExtension/Logs/CodeBuddyIDE/` 与 CN
-//! IDE 真身重复记录同一次 429，**不扫**）：
+//! 六个来源各扫一遍（PRD D1：插件宿主共享根 `CodeBuddyExtension/Logs/CodeBuddyIDE/` 与 CN
+//! IDE 真身重复记录同一次 429，**不扫**；本工具只扫插件在 VS Code 里的那一份 `Logs/VSCode/`）：
 //!
 //! | 来源 | 日志根 | 格式 | 枚举 | 归因 |
 //! |---|---|---|---|---|
@@ -23,6 +27,7 @@
 //! | CodeBuddy CLI | `~/.codebuddy/logs` | `WorkBuddy` | 日期目录 | 日志内鉴权 uid → 轮换状态文件 |
 //! | CodeBuddy IDE | `<data_dir>/logs` | `Ide` | 会话目录 + mtime | 日志内鉴权 uid → IDE 状态文件 |
 //! | CodeBuddy CN IDE | `<data_dir>/logs` | `Ide` | 会话目录 + mtime | 同上 |
+//! | CodeBuddy 插件（VS Code） | `<app_dir>/Logs/VSCode` | `Plugin` | 日期目录 + mtime | 日志内 `currentUid` → 插件状态文件 |
 //!
 //! 一次返回全部账号的当前受限状态——扫描本身就是全局的，按账号调用会把同一份日志扫 N 遍。
 //!
@@ -48,14 +53,15 @@ use crate::modules::vscode_cn_inject::{codebuddy_ide_data_dir, CodeBuddyIdeFlavo
 /// 日志根目录名（档位/IDE 数据根下）。
 const LOG_DIR_NAME: &str = "logs";
 
-/// 扫描窗口：五个来源一致，取文件 mtime 在最近 2 天内的日志（固定，不做可配置）。
+/// 扫描窗口：六个来源一致，取文件 mtime 在最近 2 天内的日志（固定，不做可配置）。
 ///
 /// 判据用 mtime 而非目录名/会话名：日志文件当天创建后会写到**次日凌晨**（本机实测
 /// `2026-09-15/` 的两个文件写到 9/16 07:59），按「最近 N 个目录」会漏掉跨天那批记录。
 ///
-/// 本机实测（release）五个来源全量扫描约 115 ms：CLI 最重（候选 43MB / 7 文件，约 66 ms，
+/// 本机实测（release）原有五个来源全量扫描约 115 ms：CLI 最重（候选 43MB / 7 文件，约 66 ms，
 /// 因为 CLI 的业务日志是完整会话记录）、CN IDE 约 12 ms、WorkBuddy 两档位合计约 7 ms。
-/// 仍远快于前端 60s 轮询间隔，因此**不建**增量索引或本地缓存层。
+/// 插件的业务日志与 CLI 同形态（完整会话记录，单文件可达数十 MB），先过字节级粗筛再逐行解析，
+/// 仍在百毫秒量级；远快于前端 60s 轮询间隔，因此**不建**增量索引或本地缓存层。
 const WINDOW_DAYS: usize = 2;
 
 /// 一天的毫秒数（mtime 收窗用）。
@@ -73,12 +79,52 @@ pub(crate) const CLI_ROTATE_DIR: &str = ".codebuddy-rotate";
 pub(crate) const CLI_STATE_FILE: &str = "state.json";
 const IDE_STATE_FILE: &str = "codebuddy_ide.json";
 const CN_IDE_STATE_FILE: &str = "codebuddy_cn_ide.json";
+/// 插件（VS Code 扩展）状态文件（`vscode_ext.rs` 的写入方），同样只读回落的 `activeAccountId`。
+const VSCODE_EXT_STATE_FILE: &str = "vscode_ext.json";
 
 /// IDE 插件在 `exthost/` 下的日志目录名（两个 IDE 一致）。
 ///
 /// 这是**唯一稳定**的过滤条件：文件名不固定（CN 侧 `腾讯云代码助手.log`，含 `.1.log` 轮转；
 /// 国际版侧还出现过 `Tencent Cloud CodeBuddy.log`），不加该过滤会把候选集从 18MB 涨到 43MB。
 const IDE_LOG_DIR_NAME: &str = "Tencent-Cloud.coding-copilot";
+
+/// CodeBuddy 插件（VS Code 扩展 `tencent-cloud.coding-copilot`）的宿主 App 目录名。
+///
+/// 插件把 `Data/`（会话）与 `Logs/`（业务日志）放在同一棵树下，按宿主分目录
+/// （`Logs/VSCode` 是插件、`Logs/CodeBuddyIDE` 是桌面 IDE 的插件宿主，后者与 CN IDE
+/// 真身重复记录同一次 429，本工具不扫）。
+const PLUGIN_APP_DIR: &str = "CodeBuddyExtension";
+
+/// 插件日志根下的宿主段目录名：VS Code。
+const PLUGIN_HOST_DIR: &str = "VSCode";
+
+/// 插件 App 目录下的日志段目录名（本机实测为大写 `Logs`，与 `Data` / `Cache` 并列）。
+///
+/// 不能复用 `LOG_DIR_NAME`（`logs`）：Windows / macOS 大小写不敏感看不出来，Linux 上会直接
+/// 定位不到插件日志根。
+const PLUGIN_LOGS_DIR: &str = "Logs";
+
+/// 插件日志里的登录态标记：`… Pushing config to all targets, currentUid: <uuid>, …`。
+///
+/// 插件没有 CLI / IDE 那样的「鉴权变更」行，这是它日志里**唯一**带完整账号 uid 的形态；
+/// 未登录时值为 `unknown`（见 `auth_uid` 的哨兵过滤）。marker 带尾随空格：`field_after`
+/// 以空格为分隔符，不带空格取到的值是空串。
+const PLUGIN_UID_MARKER: &str = "currentUid: ";
+
+/// 插件自己的限额行载体（判据见 `plugin_quota_line_has_identity`）。
+///
+/// 插件日志把工具输出 / 命令回显原样写进文件，光看文案会把源码里、别的机器日志里的
+/// 429 原文当成真事件；真实失败一定落在下列某一类本插件自己的错误记录里。
+const PLUGIN_QUOTA_CARRIERS: [&str; 6] = [
+    // `LLMClient` 的请求失败：`LLM请求失败，HTTP状态码: 429, 响应内容: …`。
+    "LLM请求",
+    "HTTP状态码",
+    // Agent 侧的错误记录（与 IDE 同一套 agent 代码）。
+    "notifyStepError",
+    "Agent execution failed",
+    "Session error",
+    "executeAsync FAILED",
+];
 
 /// CLI 启动鉴权行标记：`[FirstScreen] [AuthDoInitProbe] stage=… uid=<uuid>`。
 const CLI_AUTH_MARKER: &str = "[AuthDoInitProbe]";
@@ -160,6 +206,13 @@ const TRANSPORT_TAG: &str = "SandboxShell";
 const TRANSPORT_OUTPUT_MARKER: &str = "ProcessOutput";
 const SANDBOX_OUTPUT_MARKER: &str = "sandbox attempt output";
 
+/// 插件（VS Code 扩展）日志里的回显载体标签：命令回显与终端输出。
+const PLUGIN_TRANSPORT_TAGS: [&str; 3] = [
+    "TerminalExecutor",
+    "StandaloneTerminalManager",
+    "StandaloneTerminalProcess",
+];
+
 /// 业务日志行首时间格式（本地时间）：`9/17/2026, 12:20:31 AM.232`。
 const BUSINESS_TS_FORMAT: &str = "%m/%d/%Y, %I:%M:%S %p%.3f";
 /// 业务日志的另一种行首时间格式（24 小时制，本机实测）：`2026/9/18 15:46:30.242`。
@@ -177,6 +230,29 @@ enum LogFormat {
     WorkBuddy,
     /// `2026-09-17 10:28:26.730 [info] …`：两个 CodeBuddy IDE。
     Ide,
+    /// `[2026/11/22 07:55:51.397] [Info] [Tag] …`：VS Code 内的 CodeBuddy 插件。
+    ///
+    /// 行首时间戳与业务日志同族（`BUSINESS_TS_ALT_FORMAT`），但会话 / 模型字段是 IDE 那套
+    /// ACP agent 的（`[ModelSelection] conversationId=…, modelId=…`、`"model"` / `"conversationId"`
+    /// JSON 字段），因此两处适配分别借用 `WorkBuddy` 与 `Ide` 的解析。
+    Plugin,
+}
+
+impl LogFormat {
+    /// 该行是不是**日志记录的首行**（多行记录只有首行带时间戳）。
+    ///
+    /// 只看插件：它的工具输出 / 命令回显以裸续行写进文件，续行里可能整段引用别的日志
+    /// （`modelId=` / `currentUid:`），采信这些「上下文」会把归因带偏。其余格式的续行由
+    /// 各自的时间戳与载体标记负责（历史行为，不动）。
+    ///
+    /// 判据是**行首无缩进**的 `[`：插件日志记录从第 0 列写时间戳，回显正文则常带缩进
+    /// （本机实测续行以两个空格开头），不能先 `trim_start`。
+    fn is_record_start(self, line: &str) -> bool {
+        match self {
+            Self::Plugin => line.starts_with('['),
+            Self::WorkBuddy | Self::Ide => true,
+        }
+    }
 }
 
 /// 鉴权行标记：顺序扫描时据此维护「事件前最近一次 uid」，是新来源唯一的时态可靠账号线索。
@@ -188,6 +264,8 @@ enum AuthMarker {
     AuthDoInitProbe,
     /// 两个 CodeBuddy IDE：`[PulseServiceLifecycle] Auth session changed: … uid=<uuid>`。
     AuthSessionChanged,
+    /// CodeBuddy 插件：`… Pushing config to all targets, currentUid: <uuid>, …`。
+    PluginCurrentUid,
 }
 
 /// 去重前的原始命中行。
@@ -348,14 +426,20 @@ fn scan_text_scoped(
     let mut classifier_session: Option<(String, Option<i64>)> = None;
     let mut conversation_models: HashMap<String, String> = HashMap::new();
     let mut auth_error_model: Option<String> = None;
+    // 插件日志的「文件级当前模型」（`modelId=` / `ModelProvider initialized` 最近一次取值）。
+    let mut current_model: Option<String> = None;
     let mut current_uid: Option<String> = None;
     for line in text.lines() {
         // 传输行（工具输出 / 命令回显的载体）对上下文采集与限额检测都一律跳过。
         if is_transport_line(line) {
             continue;
         }
-        if let Some(uid) = auth_uid(line, auth) {
-            current_uid = Some(uid.to_string());
+        // 只有记录首行才提供「上下文」（续行是回显正文，见 `LogFormat::is_record_start`）。
+        let record = format.is_record_start(line);
+        if record {
+            if let Some(uid) = auth_uid(line, auth) {
+                current_uid = Some(uid.to_string());
+            }
         }
         match format {
             LogFormat::WorkBuddy => {
@@ -406,6 +490,34 @@ fn scan_text_scoped(
                     }
                 }
             }
+            LogFormat::Plugin if record => {
+                // 与 IDE 同一套 ACP agent 线索：`[ModelSelection] conversationId=…, modelId=…`、
+                // `[AcpAgent:<conv>] … modelId=…`。会话级映射保证「该会话在事件前选用的模型」
+                // 优先于文件级兜底。
+                if line.contains(IDE_MODEL_FIELD) {
+                    if let Some(model) = ide_model_id(line) {
+                        current_model = Some(model.to_string());
+                        if let Some(conversation) = ide_session_id(line) {
+                            conversation_models.insert(conversation.to_string(), model.to_string());
+                        }
+                    }
+                }
+                // `DeepSeek ModelProvider initialized, modelId: <m>, modelName: …`：每次请求前都会写，
+                // 是「本行没有模型字段」时的最近一次取值。
+                if let Some(model) =
+                    model_after(line, "modelId: ").filter(|value| known_model(value))
+                {
+                    current_model = Some(model.to_string());
+                }
+                // 文件级兜底：`[handleAuthError]` 只在调用失败时出现，因此该值不会跨会话陈旧。
+                if line.contains(IDE_AUTH_ERROR_MARKER) {
+                    if let Some(model) = ide_model_id(line) {
+                        auth_error_model = Some(model.to_string());
+                    }
+                }
+            }
+            // 续行（回显正文）不提供上下文；限额判定本身也会因为没有行首时间戳而丢弃它。
+            LogFormat::Plugin => {}
         }
         if !QUOTA_MARKERS.iter().any(|marker| line.contains(marker)) {
             continue;
@@ -437,7 +549,19 @@ fn scan_text_scoped(
             LogFormat::Ide => {
                 ide_attribution(line, &conversation_models, auth_error_model.as_deref())
             }
+            LogFormat::Plugin => {
+                // 行内线索（会话 id / 本行模型）优先；插件多数限额行不带会话 id，最后回落到
+                // 「事件前最近一次已知模型」（`current_model`）而不是标「未知模型」。
+                let fallback = current_model.as_deref().or(auth_error_model.as_deref());
+                ide_attribution(line, &conversation_models, fallback)
+            }
         };
+        // 插件日志与 WorkBuddy 会话日志同病：工具输出 / 命令回显会把**任意文本**（源码里的
+        // 限额文案、测试 fixture、别的机器日志片段）原样写进文件。真实失败一定带事件身份
+        // （会话 id / 模型）或本插件自己的错误载体，纯文案回显两条都不满足 ⇒ 丢弃，不像素猜。
+        if format == LogFormat::Plugin && !plugin_quota_line_has_identity(line) {
+            continue;
+        }
         // WorkBuddy 两档位的限额行必须有事件身份（行尾 `(requestId/sessionId)` 或 `sessionId=`）：
         // 它们的会话日志会把任意文本原样回显进文件（诊断命令、工具输出），无身份的行只能落到
         // 分类器兜底上 —— 账号/模型都会错归（2026-09-18 glm 假 chip 实证）。宁可少显示。
@@ -458,6 +582,24 @@ fn scan_text_scoped(
     hits
 }
 
+/// 插件限额行是否自带「这是真事件」的身份证据。
+///
+/// 判据（任一即可）：
+/// - 本行带会话 id：`[AcpAgent:<conv>]` / `[AcpConnection:<conv>]` / `conversationId=` /
+///   `"conversationId":"<conv>"`；
+/// - 本行带模型：`modelId=` / `"model":"<m>"`；
+/// - 本行属于插件自己的错误记录（见 `PLUGIN_QUOTA_CARRIERS`）。
+///
+/// 只带文案的行（工具回显的源码片段、别的机器日志）一律不算：宁可少显示，不可显示错账号。
+fn plugin_quota_line_has_identity(line: &str) -> bool {
+    ide_session_id(line).is_some()
+        || ide_model_id(line).is_some()
+        || ide_json_model(line).is_some()
+        || PLUGIN_QUOTA_CARRIERS
+            .iter()
+            .any(|marker| line.contains(marker))
+}
+
 /// 回显行：WorkBuddy 会把工具输出 / 命令回显整段塞进 `[SandboxShell] ProcessOutput …
 /// | content=…`（及 Sandbox 系列的 stdout/stderr 摘要），其中可能带着**别处日志的原文**
 /// ——包括 429 行与其 requestId。按原样解析会把回显当成真事件（截断行还会错落归因到回显
@@ -467,9 +609,15 @@ fn scan_text_scoped(
 /// `ProcessOutput` / `sandbox attempt output`。不按整行判定 —— 真实 429 正文
 /// （IDE 的 `Agent execution failed` 带完整请求体）里出现 `stdout(` / `stderr(` /
 /// `content=` 是常事，整行匹配会把真事件一起误删（2026-09-20 审查反例）。
+///
+/// 插件（VS Code 扩展）的载体是同一类：`[TerminalExecutor] 命令: …`（命令回显）、
+/// `[StandaloneTerminalManager] Running command …` 与
+/// `[StandaloneTerminalProcess] … decodedPreview=…`（终端输出）。本机实测这些行会把
+/// 日志原文（含 429 文案）整段带进来。
 fn is_transport_line(line: &str) -> bool {
     let (tags, body) = split_logger_tags(line);
     tags.contains(TRANSPORT_TAG)
+        || PLUGIN_TRANSPORT_TAGS.iter().any(|tag| tags.contains(tag))
         || body.starts_with(TRANSPORT_OUTPUT_MARKER)
         || body.starts_with(SANDBOX_OUTPUT_MARKER)
 }
@@ -598,6 +746,8 @@ fn collect_events(root: &Path, format: LogFormat, auth: AuthMarker) -> Vec<Event
         LogFormat::WorkBuddy => windowed_log_files(root, cutoff_ms),
         // IDE 会话目录下按插件目录过滤 + 文件 mtime 收窗。
         LogFormat::Ide => ide_log_files(root, cutoff_ms),
+        // 插件：`<root>/<YYYY-MM-DD>/<工作区>__<hash>.log`，与业务日志同族（日期目录 + mtime 收窗）。
+        LogFormat::Plugin => windowed_log_files(root, cutoff_ms),
     };
     let mut hits = Vec::new();
     for file in files {
@@ -609,6 +759,9 @@ fn collect_events(root: &Path, format: LogFormat, auth: AuthMarker) -> Vec<Event
 /// 两个 IDE 的候选日志文件：
 /// `<root>/<YYYYMMDDTHHMMSS>/window<N>/exthost/Tencent-Cloud.coding-copilot/` 下的**所有
 /// 常规文件**（不限文件名/扩展名），只保留 `mtime ≥ cutoff_ms` 的。
+///
+/// 注意：插件的日志布局与这里不同（`<root>/<YYYY-MM-DD>/<工作区>__<hash>.log`），
+/// 走 `windowed_log_files`。
 ///
 /// 两个关键决策（研究报告 §B1）：
 /// - 会话目录名是**会话启动时间**，不是内容日期，且旧会话目录仍会被追加写入（本机那次 429
@@ -706,11 +859,11 @@ fn dedupe(hits: Vec<Hit>) -> Vec<Event> {
 ///
 /// WorkBuddy 格式：业务日志是本地时间，SDK 日志是 UTC（`2026-09-16T16:20:31.523Z`），
 /// 两者都折算到同一绝对时间轴后再比较。IDE 格式：行首 `2026-09-17 10:28:26.730` 定长
-/// 23 字节，本地时间、无时区标记。
+/// 23 字节，本地时间、无时区标记。插件格式与业务日志同族：`[2026/11/22 07:55:51.397] …`。
 fn line_timestamp(line: &str, format: LogFormat) -> Option<i64> {
     let trimmed = line.trim_start();
     let naive = match format {
-        LogFormat::WorkBuddy => {
+        LogFormat::WorkBuddy | LogFormat::Plugin => {
             let head = trimmed.split_whitespace().next().unwrap_or_default();
             if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(head) {
                 return Some(parsed.timestamp_millis());
@@ -886,18 +1039,20 @@ fn known_model(value: &str) -> bool {
 
 /// 鉴权行给出的账号 uid（顺序扫描时维护「事件前最近一次」）。
 ///
-/// `uid=none` 是「无会话 / 未登录」的哨兵值，必须忽略。
+/// `uid=none` / `currentUid: unknown` 是「无会话 / 未登录」的哨兵值，必须忽略。
 fn auth_uid(line: &str, auth: AuthMarker) -> Option<&str> {
-    let marker = match auth {
+    let (marker, field) = match auth {
         AuthMarker::None => return None,
-        AuthMarker::AuthDoInitProbe => CLI_AUTH_MARKER,
-        AuthMarker::AuthSessionChanged => IDE_AUTH_MARKER,
+        AuthMarker::AuthDoInitProbe => (CLI_AUTH_MARKER, "uid="),
+        AuthMarker::AuthSessionChanged => (IDE_AUTH_MARKER, "uid="),
+        // 插件：`… Pushing config to all targets, currentUid: <uuid>, …`
+        AuthMarker::PluginCurrentUid => (PLUGIN_UID_MARKER, PLUGIN_UID_MARKER),
     };
     if !line.contains(marker) {
         return None;
     }
-    let uid = field_after(line, "uid=")?;
-    (!uid.eq_ignore_ascii_case("none")).then_some(uid)
+    let uid = field_after(line, field)?;
+    (!uid.eq_ignore_ascii_case("none") && !uid.eq_ignore_ascii_case("unknown")).then_some(uid)
 }
 
 /// 取行首定长窗口（对齐到字符边界，不切碎多字节字符）。
@@ -1143,10 +1298,10 @@ impl ActiveAccount {
     }
 }
 
-/// 账号库 `uid → 账号 id` 映射（CLI 与两个 IDE 的日志内鉴权 uid 归因用）。
+/// 账号库 `uid → 账号 id` 映射（CLI / 两个 IDE / VS Code 插件的日志内鉴权 uid 归因用）。
 ///
-/// 不按档位过滤：CLI 跨两档位共用同一套账号库，IDE 侧写入的账号也未必与日志来源档位一致；
-/// uid 在账号库内唯一（导入即按 uid 去重），过滤只会漏、不会错。
+/// 不按档位过滤：CLI 跨两档位共用同一套账号库，IDE 与插件侧写入的账号也未必与日志来源档位
+/// 一致；uid 在账号库内唯一（导入即按 uid 去重），过滤只会漏、不会错。
 fn account_id_by_uid() -> HashMap<String, String> {
     account::load_accounts()
         .iter()
@@ -1154,7 +1309,7 @@ fn account_id_by_uid() -> HashMap<String, String> {
         .collect()
 }
 
-/// 新来源（CLI / 两个 IDE）的账号归因。
+/// 新来源（CLI / 两个 IDE / VS Code 插件）的账号归因。
 ///
 /// ① 事件 uid → 账号库 `uid → id`（日志内鉴权行，时态正确）；② 回落该来源状态文件的
 /// `activeAccountId`（带 `updatedAt ≤ 事件时刻` 门控）；③ 都不满足 → 丢弃该事件，
@@ -1249,11 +1404,41 @@ fn cli_state_path() -> PathBuf {
     home_dir().join(CLI_ROTATE_DIR).join(CLI_STATE_FILE)
 }
 
+/// 插件（VS Code 扩展）状态文件（`~/.wb-switch/vscode_ext.json`）。
+fn vscode_ext_state_path() -> PathBuf {
+    store_dir().join(VSCODE_EXT_STATE_FILE)
+}
+
+/// CodeBuddy 插件（VS Code 扩展）的业务日志根：`<app data>/CodeBuddyExtension/Logs/VSCode`。
+///
+/// 与插件的 `Data/` 同根（Windows 实测 `%LOCALAPPDATA%\CodeBuddyExtension\Logs\VSCode`），
+/// 各平台的应用数据根交给 `dirs`：Windows 是 `%LOCALAPPDATA%`、macOS 是
+/// `~/Library/Application Support`、Linux 是 `$XDG_DATA_HOME`。macOS / Linux 的实际位置
+/// 未实测，额外把 `Caches` / `XDG_CACHE_HOME` 同类目录也作为候选。
+///
+/// 只返回**真实存在**的候选：插件没装 / 从没跑过时返回 `None`，调用方既不扫也不报错。
+fn plugin_logs_root() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for base in [dirs::data_local_dir(), dirs::data_dir(), dirs::cache_dir()]
+        .into_iter()
+        .flatten()
+    {
+        let candidate = base
+            .join(PLUGIN_APP_DIR)
+            .join(PLUGIN_LOGS_DIR)
+            .join(PLUGIN_HOST_DIR);
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates.into_iter().find(|path| path.is_dir())
+}
+
 // ---------------------------------------------------------------------------
 // 扫描缓存与范围（hook 通路接入后：逐来源判定）
 // ---------------------------------------------------------------------------
 
-/// 日志扫描的最小间隔：与前端节流口径一致（hook 已安装时 IDE 日志仍按 5 分钟扫一次）。
+/// 日志扫描的最小间隔：与前端节流口径一致（hook 已安装时 IDE / 插件日志仍按 5 分钟扫一次）。
 ///
 /// 前端在「距上次扫描 ≥ 5 分钟」时才发起请求，后端这一层是不依赖前端行为的兜底：
 /// 事件驱动的拉取、页面反复开关都不会触发额外的全量扫描。
@@ -1264,10 +1449,12 @@ const SCAN_MIN_INTERVAL_MS: i64 = 5 * 60 * 1000;
 enum ScanSource {
     /// WorkBuddy 客户端（两档位各算一个来源）。
     WorkBuddy(WbVariant),
-    /// CodeBuddy CLI（与两个 IDE **共用** `~/.codebuddy/settings.json`）。
+    /// CodeBuddy CLI（与 VS Code 插件**共用** `~/.codebuddy/settings.json`）。
     Cli,
     /// CodeBuddy IDE 的一个形态（429 不触发任何事件；`scanIdeLogs` 开启且数据根存在才扫）。
     Ide(CodeBuddyIdeFlavor),
+    /// VS Code 内的 CodeBuddy 插件（`Stop` payload 不带限额文案，日志是唯一数据源）。
+    VscodeExt,
 }
 
 impl ScanSource {
@@ -1279,6 +1466,7 @@ impl ScanSource {
             Self::Cli => 2,
             Self::Ide(CodeBuddyIdeFlavor::Intl) => 3,
             Self::Ide(CodeBuddyIdeFlavor::Cn) => 4,
+            Self::VscodeExt => 5,
         }
     }
 }
@@ -1290,10 +1478,10 @@ struct ScanScope(u8);
 impl ScanScope {
     /// 一个来源都不扫。
     const NONE: Self = Self(0);
-    /// 全量五源。生产路径的范围一律由 `scan_scope` 按来源算出（可能正好是它），
+    /// 全量六源。生产路径的范围一律由 `scan_scope` 按来源算出（可能正好是它），
     /// 这里保留给缓存超集语义的测试用。
     #[cfg(test)]
-    const ALL: Self = Self(0b1_1111);
+    const ALL: Self = Self(0b11_1111);
 
     fn insert(&mut self, source: ScanSource) {
         self.0 |= 1 << source.bit();
@@ -1313,8 +1501,8 @@ impl ScanScope {
 struct ScanRoots {
     /// 需要按「数据根存在 且 该处未注册 hook」判定的来源：CLI 与 WorkBuddy 两档位。
     hook_sources: Vec<(ScanSource, PathBuf, PathBuf)>,
-    /// 只判「数据根存在」的来源：两个 IDE。
-    ide_sources: Vec<(ScanSource, PathBuf)>,
+    /// 只判「目录存在」的来源：两个 IDE（数据根）与 VS Code 插件（日志根）。
+    log_sources: Vec<(ScanSource, PathBuf)>,
     /// 本工具 hook 脚本的绝对路径（配置里的 marker）。
     marker: String,
 }
@@ -1336,15 +1524,20 @@ impl ScanRoots {
             cli_root.clone(),
             cli_root.join(SETTINGS_FILE_NAME),
         ));
-        let ide_sources = [CodeBuddyIdeFlavor::Intl, CodeBuddyIdeFlavor::Cn]
-            .into_iter()
-            .filter_map(|flavor| {
-                codebuddy_ide_data_dir(flavor).map(|dir| (ScanSource::Ide(flavor), dir))
-            })
-            .collect();
+        let mut log_sources: Vec<(ScanSource, PathBuf)> =
+            [CodeBuddyIdeFlavor::Intl, CodeBuddyIdeFlavor::Cn]
+                .into_iter()
+                .filter_map(|flavor| {
+                    codebuddy_ide_data_dir(flavor).map(|dir| (ScanSource::Ide(flavor), dir))
+                })
+                .collect();
+        // 插件只在日志根真实存在（装了插件且跑过）时入范围；定位不到平台目录时同样跳过。
+        if let Some(root) = plugin_logs_root() {
+            log_sources.push((ScanSource::VscodeExt, root));
+        }
         Self {
             hook_sources,
-            ide_sources,
+            log_sources,
             marker: hook_marker(),
         }
     }
@@ -1354,8 +1547,8 @@ impl ScanRoots {
 ///
 /// - CLI / WorkBuddy(x)：数据根存在 **且** 该处配置未注册本工具 hook —— 某处注册失败
 ///   （非法 JSON / 用户手删条目）时只有那一处回退日志扫描，其余来源继续走事件通路；
-/// - IDE(x)：`scan_ide_logs` 开启 **且** 数据根存在才扫（IDE 的 429 不触发任何事件，
-///   日志是它唯一的数据源；开关关闭时两个 IDE 一律不入范围）。
+/// - IDE(x) / 插件：`scan_ide_logs` 开启 **且** 目录存在才扫（两者的 429 都不会带来可用的
+///   hook 事件，日志是唯一数据源；开关关闭时一律不入范围）。
 fn scan_scope(roots: &ScanRoots, scan_ide_logs: bool) -> ScanScope {
     let mut scope = ScanScope::NONE;
     for (source, data_root, settings) in &roots.hook_sources {
@@ -1364,8 +1557,8 @@ fn scan_scope(roots: &ScanRoots, scan_ide_logs: bool) -> ScanScope {
         }
     }
     if scan_ide_logs {
-        for (source, data_root) in &roots.ide_sources {
-            if data_root.is_dir() {
+        for (source, root) in &roots.log_sources {
+            if root.is_dir() {
                 scope.insert(*source);
             }
         }
@@ -1380,7 +1573,7 @@ fn scan_ide_logs_of(cfg: &Value) -> bool {
         .unwrap_or(true)
 }
 
-/// 当前配置是否扫描两个 CodeBuddy IDE 的日志。
+/// 当前配置是否扫描两个 CodeBuddy IDE 与 VS Code 插件的日志。
 fn scan_ide_logs_enabled() -> bool {
     scan_ide_logs_of(&crate::modules::config::load_rate_limit_config())
 }
@@ -1468,7 +1661,7 @@ fn scan_sources(scope: ScanScope) -> Vec<Resolved> {
     // **不扫** `CodeBuddyExtension/Logs/CodeBuddyIDE/`：它是插件宿主的跨 App 共享日志根，
     // 与 CN IDE 真身重复记录同一次 429（同一 requestId、行时间差 3 ms），扫它会重复展示
     // 且档位归属不清（PRD D1）。
-    let mut ide_uid_to_account: Option<HashMap<String, String>> = None;
+    let mut uid_to_account: Option<HashMap<String, String>> = None;
     for (flavor, state_file) in [
         (CodeBuddyIdeFlavor::Intl, IDE_STATE_FILE),
         (CodeBuddyIdeFlavor::Cn, CN_IDE_STATE_FILE),
@@ -1485,12 +1678,25 @@ fn scan_sources(scope: ScanScope) -> Vec<Resolved> {
             LogFormat::Ide,
             AuthMarker::AuthSessionChanged,
         );
-        let uid_to_account = ide_uid_to_account.get_or_insert_with(account_id_by_uid);
+        let uid_to_account = uid_to_account.get_or_insert_with(account_id_by_uid);
         resolved.extend(resolve_by_uid(
             &events,
             uid_to_account,
             &ActiveAccount::load(&store_dir().join(state_file)),
         ));
+    }
+    // ④ VS Code 内的 CodeBuddy 插件：与 IDE 同一套 ACP agent 日志内容（行首时间戳不同），
+    // 归因走日志内 `currentUid` → 账号库；回落到插件状态文件（`updatedAt ≤ 事件时刻` 门控）。
+    if scope.contains(ScanSource::VscodeExt) {
+        if let Some(root) = plugin_logs_root() {
+            let events = collect_events(&root, LogFormat::Plugin, AuthMarker::PluginCurrentUid);
+            let uid_to_account = uid_to_account.get_or_insert_with(account_id_by_uid);
+            resolved.extend(resolve_by_uid(
+                &events,
+                uid_to_account,
+                &ActiveAccount::load(&vscode_ext_state_path()),
+            ));
+        }
     }
     resolved
 }
@@ -1499,17 +1705,17 @@ fn scan_sources(scope: ScanScope) -> Vec<Resolved> {
 ///
 /// 两条通路合并：
 /// - **hook 通路**（CLI / WorkBuddy 两档位）：事件驱动、实时归因，由 `rate_limit_events` 持有；
-/// - **日志扫描**（两个 IDE 只走这条，受 `scanIdeLogs` 开关约束；CLI / WorkBuddy 只在「该处未注册 hook」时回退扫描）：
-///   按 `SCAN_MIN_INTERVAL_MS` 节流，合并后的 `scannedAt` 是**最近一次真实扫描**的时刻
-///   （前端据此节流）。
+/// - **日志扫描**（两个 IDE 与 VS Code 插件只走这条，受 `scanIdeLogs` 开关约束；CLI / WorkBuddy
+///   只在「该处未注册 hook」时回退扫描）：按 `SCAN_MIN_INTERVAL_MS` 节流，合并后的 `scannedAt`
+///   是**最近一次真实扫描**的时刻（前端据此节流）。
 ///
 /// 不接收档位参数：扫描本身就是全局的，按档位调用会把同一份日志扫 N 遍。
 pub fn get_rate_limits() -> Value {
     let now = now_ms();
     // 限额监听关闭时不再扫日志（hook 信号照常入账，由后端持有）。
     let enabled = crate::modules::rate_limit_events::rate_limit_enabled();
-    // 「扫描 CodeBuddy IDE 日志」是独立开关：关闭后两个 IDE 一律不入 scope，
-    // CLI / WorkBuddy 的逐来源判定（hook 未接上则回退日志）不受影响。
+    // 「扫描 CodeBuddy IDE / 插件日志」是独立开关：关闭后两个 IDE 与 VS Code 插件一律不入
+    // scope，CLI / WorkBuddy 的逐来源判定（hook 未接上则回退日志）不受影响。
     let scan_ide_logs = scan_ide_logs_enabled();
     // 逐来源判定：不存在的客户端不参与扫描；已注册 hook 的来源交给事件通路。
     // 装 / 卸 hook 只作废缓存（`invalidate_scan_cache`），下一次按当前范围重算 ——
@@ -1840,7 +2046,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // CodeBuddy CLI 与两个 IDE 的样本（行骨架取自本机真实日志，id/uid 已替换）
+    // CodeBuddy CLI / 两个 IDE / VS Code 插件的样本（行骨架取自本机真实日志，id/uid 已替换）
     // -----------------------------------------------------------------------
 
     /// IDE 会话 id（`conversationId`，32 位 hex）。
@@ -2828,6 +3034,374 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // VS Code 内的 CodeBuddy 插件
+    // -----------------------------------------------------------------------
+
+    /// 插件会话 id（`[AcpAgent:<conv32>]` / `conversationId=`，与 IDE 同形态）。
+    const PLUGIN_CONV: &str = "05205c8253444ab8a9102842cc292b32";
+
+    /// 插件业务日志的一行：`[2026/9/17 10:28:26.730] [Error] [Tag] body`（本机实测形态）。
+    fn plugin_line(timestamp: &str, level: &str, tag: &str, body: &str) -> String {
+        format!("[{timestamp}] [{level}] [{tag}] {body}")
+    }
+
+    /// 插件登录态行：`… Pushing config to all targets, currentUid: <uid>, …`。
+    fn plugin_uid_line(uid: &str) -> String {
+        plugin_line(
+            "2026/9/17 10:26:01.100",
+            "Info",
+            "ProductConfigChangedNotifier",
+            &format!(
+                " [ProductConfigChangedNotifier] Pushing config to all targets, currentUid: {uid}, instance: 3mhlj0, connections count: 0"
+            ),
+        )
+    }
+
+    /// 插件一次 429 的**真实**行集合（本机插件版本里 agent 侧的同一批记录）：
+    /// 分类 / 会话 / 执行三层都写，其中只有部分行带会话 id 或模型。
+    fn plugin_quota_lines(conversation: &str) -> Vec<String> {
+        let quota = cn_quota_with(conversation, CN_REQUEST, "2026-09-17 17:59:27");
+        vec![
+            plugin_line(
+                "2026/9/17 10:28:26.730",
+                "Error",
+                "BaseAgent:craft",
+                &format!(
+                    " [{CN_REQUEST}]  notifyStepError responseBody: \"{{\\\"code\\\":6004,\\\"msg\\\":\\\"{quota}\\\",\\\"requestId\\\":\\\"{CN_REQUEST}\\\"}}\""
+                ),
+            ),
+            plugin_line(
+                "2026/9/17 10:28:26.741",
+                "Error",
+                "AgentReporter",
+                &format!(
+                    " [{}]  Agent execution failed: {{\"statusCode\":429,\"requestBodyValues\":{{\"model\":\"{IDE_MODEL}\"}},\"responseBody\":\"{{\\\"code\\\":6004,\\\"msg\\\":\\\"{quota}\\\"}}\"}}",
+                    CN_REQUEST
+                ),
+            ),
+            plugin_line(
+                "2026/9/17 10:28:26.746",
+                "Error",
+                "CraftInvokableAgent",
+                &format!(" [{}]  Execution failed: {quota}", CN_REQUEST),
+            ),
+            plugin_line(
+                "2026/9/17 10:28:26.751",
+                "Error",
+                &format!("AcpAgent:{conversation}"),
+                &format!(" Session error: {quota}"),
+            ),
+            plugin_line(
+                "2026/9/17 10:28:26.752",
+                "Error",
+                "AgentSessionManager",
+                &format!(
+                    " executeAsync FAILED: conversationId={conversation}, errorCode=6004, traceId={CN_REQUEST}, message={quota}"
+                ),
+            ),
+        ]
+    }
+
+    /// 插件的会话级模型线索（`[ModelSelection]`），与 IDE 同格式。
+    fn plugin_model_selection_line(conversation: &str, model: &str) -> String {
+        plugin_line(
+            "2026/9/17 10:28:25.919",
+            "Info",
+            "ModelSelection",
+            &format!(
+                " [ModelSelection] conversationId={conversation}, mode=craft, modelId={model}, source=user-selected"
+            ),
+        )
+    }
+
+    /// 插件一次 429 的 5 行书写聚合为 1 条，uid / 会话 / 模型 / 重置时刻全部正确。
+    #[test]
+    fn plugin_event_lines_collapse_into_one_event_with_uid_and_model() {
+        let text = [
+            plugin_uid_line(UID_A),
+            plugin_model_selection_line(PLUGIN_CONV, IDE_MODEL),
+            plugin_quota_lines(PLUGIN_CONV).join("\n"),
+        ]
+        .join("\n");
+        let events = dedupe(scan_text(
+            &text,
+            LogFormat::Plugin,
+            AuthMarker::PluginCurrentUid,
+        ));
+        assert_eq!(events.len(), 1, "一次 429 写 5 行仍是一次事件");
+        assert_eq!(
+            events[0].hit_count, 4,
+            "无身份的那行（`Execution failed`）必须被丢掉，其余 4 行入账"
+        );
+        assert_eq!(events[0].session_id.as_deref(), Some(PLUGIN_CONV));
+        assert_eq!(events[0].model.as_deref(), Some(IDE_MODEL));
+        assert_eq!(events[0].reset_at, CN_RESET_AT);
+        assert_eq!(events[0].uid.as_deref(), Some(UID_A));
+        // 发生时刻取最早的命中行（10:28:26.730，本地时间）。
+        let at = Local
+            .with_ymd_and_hms(2026, 9, 17, 10, 28, 26)
+            .earliest()
+            .expect("测试时间必须存在");
+        assert_eq!(events[0].first_seen_at, at.timestamp_millis() + 730);
+    }
+
+    /// 插件日志的模型回落：限额行本身不带模型时取事件前最近一次已知模型
+    /// （`ModelProvider initialized, modelId: …`），未知哨兵不得覆盖已知值。
+    #[test]
+    fn plugin_falls_back_to_the_last_known_model_before_the_event() {
+        let quota = plugin_line(
+            "2026/9/17 10:28:26.751",
+            "Error",
+            &format!("AcpAgent:{PLUGIN_CONV}"),
+            &format!(
+                " Session error: {}",
+                cn_quota_with(PLUGIN_CONV, CN_REQUEST, "2026-09-17 17:59:27")
+            ),
+        );
+        let initialized = |model: &str| {
+            plugin_line(
+                "2026/9/17 10:28:26.700",
+                "Info",
+                "BaseAgent:craft",
+                &format!(" DeepSeek ModelProvider initialized, modelId: {model}, modelName: X"),
+            )
+        };
+
+        // ① 事件前有已知模型 → 用它。
+        let text = [initialized("hy4-preview-f"), quota.clone()].join("\n");
+        let events = dedupe(scan_text(
+            &text,
+            LogFormat::Plugin,
+            AuthMarker::PluginCurrentUid,
+        ));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].model.as_deref(), Some("hy4-preview-f"));
+
+        // ② `auto` 是未知哨兵：不显示成模型名，也不覆盖此前已知值。
+        let text = [
+            initialized("hy4-preview-f"),
+            initialized("auto"),
+            quota.clone(),
+        ]
+        .join("\n");
+        let events = dedupe(scan_text(
+            &text,
+            LogFormat::Plugin,
+            AuthMarker::PluginCurrentUid,
+        ));
+        assert_eq!(events[0].model.as_deref(), Some("hy4-preview-f"));
+
+        // ③ 完全没有模型线索 → 未知（不猜）。
+        let events = dedupe(scan_text(
+            &quota,
+            LogFormat::Plugin,
+            AuthMarker::PluginCurrentUid,
+        ));
+        assert_eq!(events[0].model, None);
+    }
+
+    /// 插件日志会把工具输出 / 命令回显原样写进文件：只有文案、没有事件身份的行不得入账
+    /// （回归「grep 日志 / 读源码里的 fixture」这类假事件）。
+    #[test]
+    fn plugin_echoed_quota_text_is_not_an_event() {
+        let quota = cn_quota_with(PLUGIN_CONV, CN_REQUEST, "2026-09-17 17:59:27");
+        let text = [
+            // ① 命令回显（`[TerminalExecutor]` 是本机实测的外层载体）。
+            plugin_line(
+                "2026/9/17 10:29:00.000",
+                "Info",
+                "TerminalExecutor",
+                &format!(" 命令: \"grep 429 {quota}\""),
+            ),
+            // ② 终端输出的载体行（里面可能嵌着整行日志原文）。
+            plugin_line(
+                "2026/9/17 10:29:01.000",
+                "Info",
+                "StandaloneTerminalProcess",
+                &format!(
+                    " [StandaloneTerminal][ChunkDebug][stdout#3] decodedPreview=[2026-09-17 10:28:26.751] [error] [AcpAgent:{PLUGIN_CONV}] Session error: {quota}"
+                ),
+            ),
+            // ③ 只有文案 + 时间戳（源码 / fixture 回显）：没有会话、模型与本插件错误载体。
+            plugin_line(
+                "2026/9/17 10:29:02.000",
+                "Error",
+                "CraftInvokableAgent",
+                &format!("  Execution failed: {quota}"),
+            ),
+            // ④ 真正的错误记录照常入账。
+            plugin_line(
+                "2026/9/17 10:29:03.000",
+                "Error",
+                &format!("AcpAgent:{PLUGIN_CONV}"),
+                &format!(" Session error: {quota}"),
+            ),
+        ]
+        .join("\n");
+        let events = dedupe(scan_text(
+            &text,
+            LogFormat::Plugin,
+            AuthMarker::PluginCurrentUid,
+        ));
+        assert_eq!(events.len(), 1, "回显行不得产生事件");
+        assert_eq!(events[0].session_id.as_deref(), Some(PLUGIN_CONV));
+        assert_eq!(events[0].hit_count, 1);
+    }
+
+    /// 插件来源的日志根必须落在 `<app>/Logs/VSCode`（与插件数据同根的按宿主分目录布局）。
+    #[test]
+    fn plugin_logs_root_ends_with_the_vscode_host_directory() {
+        // 本机没装插件时定位不到（返回 None，不报错）；装了就必须是约定布局。
+        if let Some(root) = plugin_logs_root() {
+            assert!(
+                root.ends_with(
+                    Path::new(PLUGIN_APP_DIR)
+                        .join(PLUGIN_LOGS_DIR)
+                        .join(PLUGIN_HOST_DIR)
+                ),
+                "插件日志根不在约定位置：{root:?}"
+            );
+        }
+    }
+
+    /// 插件来源复用「日期目录 + 文件 mtime 收窗」枚举：窗口外的日志不参与扫描。
+    #[test]
+    fn plugin_source_collects_dated_files_inside_the_window() {
+        let root = temp_dir("plugin");
+        let day = root.join("2026-09-17");
+        std::fs::create_dir_all(&day).expect("插件日志目录");
+        let log = day.join("workbuddy-switch__b5abb3974a0873b680d02b8e86f3a78c.log");
+        std::fs::write(
+            &log,
+            [
+                plugin_uid_line(UID_A),
+                plugin_quota_lines(PLUGIN_CONV).join("\n"),
+            ]
+            .join("\n"),
+        )
+        .expect("插件日志");
+
+        let events = collect_events(&root, LogFormat::Plugin, AuthMarker::PluginCurrentUid);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].session_id.as_deref(), Some(PLUGIN_CONV));
+        assert_eq!(events[0].uid.as_deref(), Some(UID_A));
+
+        // 窗口外（3 天前）的统一份日志不再入账：按 mtime 收窗，不按目录名。
+        set_days_old_mtime(&log, 3);
+        assert!(collect_events(&root, LogFormat::Plugin, AuthMarker::PluginCurrentUid).is_empty());
+        // 非日期目录（插件根下可能还有别的目录）整目录跳过。
+        let other = root.join("Crash-Log");
+        std::fs::create_dir_all(&other).expect("非日期目录");
+        std::fs::write(
+            other.join("x.log"),
+            plugin_quota_lines(PLUGIN_CONV).join("\n"),
+        )
+        .expect("非日期目录日志");
+        assert!(collect_events(&root, LogFormat::Plugin, AuthMarker::PluginCurrentUid).is_empty());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 插件真实日志行的形态（本机实测，uid / 时间已替换）：时间戳、`currentUid`、`modelId=`
+    /// 与 `LLM请求失败，HTTP状态码: 429` 四处都认。
+    #[test]
+    fn plugin_parses_the_live_log_line_shapes() {
+        let text = [
+            format!(
+                "[2026/11/22 08:37:53.628] [Info] [ProductConfigChangedNotifier]  [ProductConfigChangedNotifier] Pushing config to all targets, currentUid: {UID_A}, instance: 3mhlj0, connections count: 0, productFeatures: {{\"InlineCompletions\":true}}"
+            ),
+            format!(
+                "[2026/11/22 21:12:23.070] [Info] [BaseAgent:craft]  [BaseAgent] max_tokens resolved: maxTokens=393216, requested=393216, maxInputTokens=600000, promptTokens=110459, room=477541, insufficient=false, modelId={IDE_MODEL}, step=21"
+            ),
+            // 真实请求失败行（`LLMClient` 形态）：行内只有请求序号，模型靠上一行归因。
+            format!(
+                "[2026/11/22 21:12:24.000] [Error] [LLMClient]  LLM请求 [7] 失败，已重试 2 次: LLM请求失败，HTTP状态码: 429, 响应内容: {{\"code\":6004,\"msg\":\"{}\"}}",
+                cn_quota_with(PLUGIN_CONV, CN_REQUEST, "2026-11-23 10:00:00")
+            ),
+        ]
+        .join("\n");
+        let events = dedupe(scan_text(
+            &text,
+            LogFormat::Plugin,
+            AuthMarker::PluginCurrentUid,
+        ));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].uid.as_deref(), Some(UID_A));
+        assert_eq!(events[0].model.as_deref(), Some(IDE_MODEL));
+        assert_eq!(
+            events[0].session_id, None,
+            "LLM 失败行不带会话 id：拿不到就不猜"
+        );
+        // 行首时间戳按本地时间解析（`[2026/11/22 21:12:24.000]`，2 位月 / 日）。
+        let at = Local
+            .with_ymd_and_hms(2026, 11, 22, 21, 12, 24)
+            .earliest()
+            .expect("测试时间必须存在");
+        assert_eq!(events[0].first_seen_at, at.timestamp_millis());
+    }
+
+    /// 工具回显的**续行**（没有自己的行首时间戳）里的 `modelId=` / `currentUid:` 不得污染
+    /// 后续事件的模型与账号归因。
+    #[test]
+    fn plugin_echoed_context_lines_do_not_pollute_attribution() {
+        let quota = cn_quota_with(PLUGIN_CONV, CN_REQUEST, "2026-09-17 17:59:27");
+        let text = [
+            plugin_uid_line(UID_A),
+            plugin_line(
+                "2026/9/17 10:28:26.700",
+                "Info",
+                "BaseAgent:craft",
+                " DeepSeek ModelProvider initialized, modelId: real-model, modelName: X",
+            ),
+            // 续行：agent 读到的别处日志片段（裸文本，不带行首时间戳）。
+            "  [BaseAgent:craft] max_tokens resolved: modelId=echoed-model, step=3".to_string(),
+            format!(
+                "  [ProductConfigChangedNotifier] Pushing config to all targets, currentUid: {UID_B}, instance: x"
+            ),
+            plugin_line(
+                "2026/9/17 10:28:26.751",
+                "Error",
+                &format!("AcpAgent:{PLUGIN_CONV}"),
+                &format!(" Session error: {quota}"),
+            ),
+        ]
+        .join("\n");
+        let events = dedupe(scan_text(
+            &text,
+            LogFormat::Plugin,
+            AuthMarker::PluginCurrentUid,
+        ));
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].model.as_deref(),
+            Some("real-model"),
+            "续行里的 modelId 不得覆盖真实记录"
+        );
+        assert_eq!(
+            events[0].uid.as_deref(),
+            Some(UID_A),
+            "续行里的 currentUid 不得覆盖真实记录"
+        );
+    }
+
+    /// `currentUid: unknown`（未登录）不得当成账号 uid。
+    #[test]
+    fn plugin_unknown_uid_is_ignored() {
+        let text = [
+            plugin_uid_line("unknown"),
+            plugin_quota_lines(PLUGIN_CONV).join("\n"),
+        ]
+        .join("\n");
+        let events = dedupe(scan_text(
+            &text,
+            LogFormat::Plugin,
+            AuthMarker::PluginCurrentUid,
+        ));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].uid, None);
+    }
+
+    // -----------------------------------------------------------------------
     // 新来源的账号归因（uid 优先，状态文件带 updatedAt 门控回落）
     // -----------------------------------------------------------------------
 
@@ -2962,7 +3536,8 @@ mod tests {
         assert!(narrow.covers(ides, now), "同一范围命中");
     }
 
-    /// 测试用扫描范围输入：`dir` 下按固定名字放 CLI / WorkBuddy 两档位 / 两个 IDE 的数据根。
+    /// 测试用扫描范围输入：`dir` 下按固定名字放 CLI / WorkBuddy 两档位 / 两个 IDE 的数据根
+    /// 与插件的日志根。
     ///
     /// 只拼路径，不建目录 / 文件：存在性与配置内容由各测试自己决定。
     fn scan_roots_for(dir: &Path, marker: &str) -> ScanRoots {
@@ -2987,7 +3562,7 @@ mod tests {
                     cli_root.join(SETTINGS_FILE_NAME),
                 ),
             ],
-            ide_sources: vec![
+            log_sources: vec![
                 (
                     ScanSource::Ide(CodeBuddyIdeFlavor::Intl),
                     dir.join("CodeBuddy"),
@@ -2996,9 +3571,17 @@ mod tests {
                     ScanSource::Ide(CodeBuddyIdeFlavor::Cn),
                     dir.join("CodeBuddy CN"),
                 ),
+                (ScanSource::VscodeExt, plugin_logs_dir_under(dir)),
             ],
             marker: marker.to_string(),
         }
+    }
+
+    /// 测试用的插件日志根（与真实布局同形：`<app>/Logs/VSCode`）。
+    fn plugin_logs_dir_under(base: &Path) -> PathBuf {
+        base.join(PLUGIN_APP_DIR)
+            .join(PLUGIN_LOGS_DIR)
+            .join(PLUGIN_HOST_DIR)
     }
 
     /// 注册命令里的脚本路径 marker（与 `HookLayout::marker` 同构：单引号包裹的绝对路径）。
@@ -3028,7 +3611,7 @@ mod tests {
     /// - 数据根不存在 → 不扫（也不因其缺失而报错）；
     /// - 数据根存在且该处未注册 hook → 扫（某处注册失败只有那一处回退）；
     /// - 数据根存在且已注册 hook → 不扫（交给事件通路）；
-    /// - IDE 数据根存在且 `scanIdeLogs` 开启 → 扫（IDE 的 429 不触发任何事件）。
+    /// - IDE 数据根 / 插件日志根存在且 `scanIdeLogs` 开启 → 扫（它们的 429 都不会带来可用事件）。
     #[test]
     fn scan_scope_is_decided_per_source() {
         let dir = temp_dir("scan-scope");
@@ -3039,13 +3622,15 @@ mod tests {
         let wb_cn = dir.join(".workbuddy");
         let ide_intl = dir.join("CodeBuddy");
         let ide_cn = dir.join("CodeBuddy CN");
-        // 已安装：CLI（已注册）、WorkBuddy 国内版（配置里**没有** marker）、两个 IDE。
+        let plugin_logs = plugin_logs_dir_under(&dir);
+        // 已安装：CLI（已注册）、WorkBuddy 国内版（配置里**没有** marker）、两个 IDE、插件。
         std::fs::create_dir_all(&cli_root).expect("CLI 数据根");
         std::fs::write(cli_root.join(SETTINGS_FILE_NAME), &registered).expect("CLI 配置");
         std::fs::create_dir_all(&wb_cn).expect("WorkBuddy 数据根");
         std::fs::write(wb_cn.join(SETTINGS_FILE_NAME), "{}").expect("WorkBuddy 配置");
         std::fs::create_dir_all(&ide_intl).expect("IDE 数据根");
         std::fs::create_dir_all(&ide_cn).expect("CN IDE 数据根");
+        std::fs::create_dir_all(&plugin_logs).expect("插件日志根");
 
         let roots = scan_roots_for(&dir, &marker);
 
@@ -3064,6 +3649,10 @@ mod tests {
         );
         assert!(scope.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Intl)));
         assert!(scope.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Cn)));
+        assert!(
+            scope.contains(ScanSource::VscodeExt),
+            "插件日志根存在即入范围（插件没有可用的限额 hook 事件）"
+        );
 
         // 用户手删了 CLI 的条目 → 只有 CLI 回退扫描，其余来源不受影响。
         std::fs::write(cli_root.join(SETTINGS_FILE_NAME), "{}").expect("手删条目");
@@ -3078,7 +3667,7 @@ mod tests {
         std::fs::write(cli_root.join(SETTINGS_FILE_NAME), "{ not json").expect("写坏配置");
         assert!(scan_scope(&roots, true).contains(ScanSource::Cli));
 
-        // 注册齐全 + 数据根都在 → 只剩两个 IDE。
+        // 注册齐全 + 数据根都在 → 只剩两个 IDE 与插件。
         std::fs::write(cli_root.join(SETTINGS_FILE_NAME), &registered).expect("重新注册");
         std::fs::write(wb_cn.join(SETTINGS_FILE_NAME), &registered).expect("注册 WorkBuddy");
         let scope = scan_scope(&roots, true);
@@ -3086,13 +3675,18 @@ mod tests {
         assert!(!scope.contains(ScanSource::WorkBuddy(WbVariant::Cn)));
         assert!(scope.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Intl)));
         assert!(scope.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Cn)));
+        assert!(scope.contains(ScanSource::VscodeExt));
+
+        // 插件没装（日志根不存在）→ 不入范围，也不因其缺失报错。
+        std::fs::remove_dir_all(&plugin_logs).expect("移除插件日志根");
+        assert!(!scan_scope(&roots, true).contains(ScanSource::VscodeExt));
 
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// `scanIdeLogs = false` **只关两个 IDE**：CLI / WorkBuddy 的逐来源判定完全不变。
+    /// `scanIdeLogs = false` **只关两个 IDE 与插件**：CLI / WorkBuddy 的逐来源判定完全不变。
     #[test]
-    fn ide_scan_switch_excludes_only_the_two_ide_sources() {
+    fn log_scan_switch_excludes_only_the_log_only_sources() {
         let dir = temp_dir("ide-switch");
         let marker = quoted_marker(&dir);
         let registered = registered_settings(&marker);
@@ -3105,13 +3699,15 @@ mod tests {
         std::fs::write(wb_cn.join(SETTINGS_FILE_NAME), "{}").expect("WorkBuddy 配置");
         std::fs::create_dir_all(dir.join("CodeBuddy")).expect("IDE 数据根");
         std::fs::create_dir_all(dir.join("CodeBuddy CN")).expect("CN IDE 数据根");
+        std::fs::create_dir_all(plugin_logs_dir_under(&dir)).expect("插件日志根");
 
         let roots = scan_roots_for(&dir, &marker);
 
-        // 关闭：两个 IDE 一个都不扫；CLI（已注册）仍不扫、WorkBuddy（未注册）仍回退扫描。
+        // 关闭：两个 IDE 与插件一个都不扫；CLI（已注册）仍不扫、WorkBuddy（未注册）仍回退扫描。
         let off = scan_scope(&roots, false);
         assert!(!off.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Intl)));
         assert!(!off.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Cn)));
+        assert!(!off.contains(ScanSource::VscodeExt));
         assert!(
             !off.contains(ScanSource::Cli),
             "已注册 hook 的判定不因 IDE 开关改变"
@@ -3121,10 +3717,11 @@ mod tests {
             "未接 hook 的档位仍回退日志扫描"
         );
 
-        // 重新开启 → 两个 IDE 回到范围（是关闭时的超集）。
+        // 重新开启 → 两个 IDE 与插件回到范围（是关闭时的超集）。
         let on = scan_scope(&roots, true);
         assert!(on.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Intl)));
         assert!(on.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Cn)));
+        assert!(on.contains(ScanSource::VscodeExt));
         assert!(on.covers(off), "开启是关闭的超集");
 
         std::fs::remove_dir_all(&dir).ok();

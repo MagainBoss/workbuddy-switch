@@ -1915,7 +1915,7 @@ function SupportedToolsCard() {
   );
 }
 
-/** 限额监听：总开关 + hook 接入状态（CLI / WorkBuddy 实时上报，IDE 仍走日志扫描）。 */
+/** 限额监听：总开关 + hook 接入状态（CLI / WorkBuddy 实时上报，IDE / 插件仍走日志扫描）。 */
 function RateLimitCard() {
   const [config, setConfig] = useState<RateLimitConfig | null>(null);
   const [status, setStatus] = useState<RateLimitHookStatus | null>(null);
@@ -1955,8 +1955,9 @@ function RateLimitCard() {
   }
 
   /**
-   * 「扫描 CodeBuddy IDE 日志」独立开关：只关两个 IDE 的日志来源（IDE 的 429 不触发任何
-   * 事件，日志是它唯一的数据源），CLI / WorkBuddy 的 hook 通路不受影响。
+   * 「扫描 CodeBuddy IDE / 插件日志」独立开关：只关两个 IDE 与 VS Code 插件的日志来源
+   * （两者的限额都不会带来可用的 hook 事件，日志是唯一数据源），CLI / WorkBuddy 的 hook
+   * 通路不受影响。
    */
   async function onToggleIdeLogs(scanIdeLogs: boolean) {
     if (!config || busy) return;
@@ -1968,8 +1969,8 @@ function RateLimitCard() {
       setConfig(await api.saveRateLimitConfig({ ...config, scanIdeLogs }));
       toast.success(
         scanIdeLogs
-          ? "已开启 IDE 日志扫描"
-          : "已关闭 IDE 日志扫描：两个 CodeBuddy IDE 的限额不再显示",
+          ? "已开启 IDE / 插件日志扫描"
+          : "已关闭 IDE / 插件日志扫描：两个 CodeBuddy IDE 与 VS Code 插件的限额不再显示",
       );
     } catch (e) {
       setConfig(previous);
@@ -2026,11 +2027,11 @@ function RateLimitCard() {
 
   const existingTargets = status?.targets.filter((target) => target.exists) ?? [];
   const installedCount = existingTargets.filter((target) => target.installed).length;
-  // IDE 的限额只有日志一条来源：扫描开关关闭时文案不能再说「仍按日志扫描」。
+  // IDE 与插件的限额只有日志一条来源：扫描开关关闭时文案不能再说「仍按日志扫描」。
   const ideNote =
     config?.scanIdeLogs === false
-      ? "CodeBuddy IDE 的日志扫描已关闭"
-      : "CodeBuddy IDE 无事件，仍按日志扫描";
+      ? "CodeBuddy IDE / 插件的日志扫描已关闭"
+      : "CodeBuddy IDE / 插件无事件，仍按日志扫描";
   const hookDescription = status
     ? existingTargets.length === 0
       ? `未检测到 CodeBuddy CLI / WorkBuddy 客户端：没有可接入的配置（${ideNote}）`
@@ -2060,8 +2061,8 @@ function RateLimitCard() {
         </SettingsFieldRow>
 
         <SettingsFieldRow
-          label="扫描 CodeBuddy IDE 日志"
-          description="IDE 的限额只有日志一条来源，关掉后不再显示；CodeBuddy CLI / WorkBuddy 的实时上报不受影响"
+          label="扫描 CodeBuddy IDE / 插件日志"
+          description="IDE 与 VS Code 插件的限额只有日志一条来源，关掉后不再显示；CodeBuddy CLI / WorkBuddy 的实时上报不受影响"
           htmlFor="rl-ide-scan"
           operational
         >
@@ -2070,7 +2071,7 @@ function RateLimitCard() {
             checked={config?.scanIdeLogs ?? true}
             disabled={busy || !config}
             onCheckedChange={(v) => void onToggleIdeLogs(v)}
-            aria-label="扫描 CodeBuddy IDE 日志"
+            aria-label="扫描 CodeBuddy IDE 与插件日志"
           />
         </SettingsFieldRow>
 
