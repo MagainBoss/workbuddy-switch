@@ -127,6 +127,31 @@ pub fn account_display_name(acc: &Value) -> String {
 /// 展示字段一律走 `display_value`：WorkBuddy 5.6 起 nickname/phoneNumber 可能是
 /// 加密信封对象，裸透传会导致前端 React error #31（白屏）。
 pub fn account_meta(acc: &Value) -> Value {
+    // 客户端自己续期过（`client_auth`，加密信封）时，登录态的真实有效期属于客户端那一代，
+    // 而不是账号库里更早的明文：按账号库判定会一边报「已过期 / 需重新登录」，一边客户端
+    // 其实还能用。只在客户端那一代仍未过期时采用，过期后如实回落。
+    let client_auth = acc.get("client_auth").filter(|v| v.is_object());
+    let client_expires_at = client_auth
+        .and_then(|c| c.get("expiresAt"))
+        .and_then(Value::as_i64)
+        .filter(|exp| *exp > now_ms());
+    let expires_at = client_expires_at
+        .map(|exp| json!(exp))
+        .unwrap_or_else(|| display_value(acc, "expiresAt"));
+    let refresh_expires_at = client_auth
+        .and_then(|c| c.get("refreshExpiresAt"))
+        .and_then(Value::as_i64)
+        .filter(|exp| *exp > now_ms())
+        .map(|exp| json!(exp))
+        .unwrap_or_else(|| display_value(acc, "refreshExpiresAt"));
+    let resolved_at = client_auth
+        .and_then(|c| c.get("lastRefreshTime"))
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| display_value(acc, "refreshedAt"));
+    // 客户端持有未过期凭据时登录态是活的：不再报「需重新登录」。
+    let needs_relogin = acc.get("needs_relogin").and_then(|v| v.as_bool()) == Some(true)
+        && client_expires_at.is_none();
     json!({
         "id": display_value(acc, "id"),
         "uid": display_value(acc, "uid"),
@@ -136,12 +161,16 @@ pub fn account_meta(acc: &Value) -> Value {
         "note": display_value(acc, "note"),
         "displayField": display_value(acc, "displayField"),
         "enterpriseName": display_value(acc, "enterpriseName"),
-        "expiresAt": display_value(acc, "expiresAt"),
-        "refreshExpiresAt": display_value(acc, "refreshExpiresAt"),
-        "refreshedAt": display_value(acc, "refreshedAt"),
+        "expiresAt": expires_at,
+        "refreshExpiresAt": refresh_expires_at,
+        "refreshedAt": resolved_at,
         "createdAt": display_value(acc, "createdAt"),
-        "needsRelogin": acc.get("needs_relogin").and_then(|v| v.as_bool()) == Some(true),
-        "needsReloginReason": display_value(acc, "needs_relogin_reason"),
+        "needsRelogin": needs_relogin,
+        "needsReloginReason": if needs_relogin {
+            display_value(acc, "needs_relogin_reason")
+        } else {
+            Value::Null
+        },
         // 企业版标记（issue #167）：读取时判定，供前端展示「企业版」徽标，历史数据零迁移。
         "isEnterprise": is_enterprise_account(acc),
         // 档位随元数据下发，供宿主按档位过滤列表（缺省国内版，历史数据零迁移）。
@@ -470,6 +499,19 @@ pub fn envelope_token_error(account: &Value) -> Option<String> {
                 .to_string(),
         );
     }
+    // 客户端自己续期过（`client_auth` 是它写的加密信封），账号库里的明文那一代已经过期：
+    // 本应用解不开客户端那一代，继续用旧明文只会换回 401。切换与客户端登录都不受影响。
+    let client_owned = account
+        .get("client_auth")
+        .map(Value::is_object)
+        .unwrap_or(false);
+    if client_owned && !has_unexpired_plain_token(account) {
+        return Some(
+            "该账号的最新登录态由 WorkBuddy 客户端持有（加密信封），本应用无法使用；\
+             切换与客户端登录不受影响，如需签到 / 积分请重新扫码登录该账号。"
+                .to_string(),
+        );
+    }
     None
 }
 
@@ -542,6 +584,35 @@ mod tests {
         );
     }
 
+    /// 客户端持有最新一代凭据、账号库明文已过期时，接口报可读原因而不是裸 401；
+    /// 明文仍未过期则应继续用它取数（信封只是留档，不影响接口）。
+    #[test]
+    fn client_owned_envelope_explains_expired_plaintext() {
+        let expired = json!({
+            "id": "a1",
+            "access_token": "EXPIRED",
+            "expiresAt": now_ms() - 1_000,
+            "client_auth": {
+                "accessToken": {"$wbEncrypted": 1, "envelope": "enc-at"},
+                "expiresAt": now_ms() + 86_400_000,
+            },
+        });
+        let err = envelope_token_error(&expired).expect("客户端持有凭据且明文过期应给出可读原因");
+        assert!(err.contains("客户端"), "{err}");
+        assert!(err.contains("切换"), "应说明切换不受影响：{err}");
+
+        let still_valid = json!({
+            "id": "a2",
+            "access_token": "PLAINTEXT",
+            "expiresAt": now_ms() + 86_400_000,
+            "client_auth": {"accessToken": {"$wbEncrypted": 1, "envelope": "enc-at"}},
+        });
+        assert!(
+            envelope_token_error(&still_valid).is_none(),
+            "明文仍有效时应继续用于签到 / 积分"
+        );
+    }
+
     #[test]
     fn account_meta_strips_tokens() {
         let acc = json!({
@@ -562,6 +633,52 @@ mod tests {
         assert_eq!(meta["needsReloginReason"], "刷新失败");
         assert!(meta.get("access_token").is_none(), "不得泄露 token");
         assert!(meta.get("refresh_token").is_none(), "不得泄露 token");
+    }
+
+    /// 客户端自己续期过（`client_auth`）时，登录态的真实有效期属于客户端那一代：
+    /// 账号库里的明文早已过期也不能再报「已过期 / 需重新登录」，否则用户会以为掉号。
+    #[test]
+    fn account_meta_prefers_client_owned_credential_validity() {
+        let future = now_ms() + 86_400_000;
+        let past = now_ms() - 86_400_000;
+        let acc = json!({
+            "id": "a1",
+            "expiresAt": past,
+            "refreshExpiresAt": past,
+            "refreshedAt": past,
+            "needs_relogin": true,
+            "needs_relogin_reason": "刷新失败",
+            "client_auth": {
+                "accessToken": {"$wbEncrypted": 1, "envelope": "enc-at"},
+                "refreshToken": {"$wbEncrypted": 1, "envelope": "enc-rt"},
+                "expiresAt": future,
+                "refreshExpiresAt": future,
+                "lastRefreshTime": 1234,
+            },
+        });
+
+        let meta = account_meta(&acc);
+        assert_eq!(meta["expiresAt"], future);
+        assert_eq!(meta["refreshExpiresAt"], future);
+        assert_eq!(meta["refreshedAt"], 1234);
+        assert_eq!(
+            meta["needsRelogin"], false,
+            "客户端持有有效凭据时登录态是活的"
+        );
+        assert_eq!(meta["needsReloginReason"], Value::Null);
+
+        // 客户端那一代也过期了：如实回落成账号库的判定。
+        let stale_client = json!({
+            "id": "a2",
+            "expiresAt": past,
+            "needs_relogin": true,
+            "needs_relogin_reason": "刷新失败",
+            "client_auth": {"expiresAt": past},
+        });
+        let meta = account_meta(&stale_client);
+        assert_eq!(meta["expiresAt"], past);
+        assert_eq!(meta["needsRelogin"], true);
+        assert_eq!(meta["needsReloginReason"], "刷新失败");
     }
 
     #[test]

@@ -848,6 +848,15 @@ async fn api_switch(Json(body): Json<Value>) -> Response {
         *SWITCH_PROGRESS.lock().unwrap() = Some(msg.to_string());
     });
 
+    // 切号前先把目标账号的凭据对齐到最新一代（详见 refresh::prepare_account_for_switch）：
+    // 写进认证文件的那一代必须是唯一活着的一代，否则客户端启动后拿被轮转掉的 refresh
+    // token 续期会被拒绝，用户看到的就是刚切过去就掉登录。
+    *SWITCH_PROGRESS.lock().unwrap() = Some("正在校验目标账号登录态…".to_string());
+    if let Err(error) = refresh::prepare_account_for_switch(&account_id).await {
+        *SWITCH_RUNNING.lock().unwrap() = false;
+        return json_err(error, StatusCode::BAD_REQUEST);
+    }
+
     let result = tokio::task::spawn_blocking(move || {
         switch::switch_account(
             Some(&progress),
