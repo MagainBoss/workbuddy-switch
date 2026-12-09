@@ -661,7 +661,10 @@ mod tests {
         assert_eq!(meta["expiresAt"], future);
         assert_eq!(meta["refreshExpiresAt"], future);
         assert_eq!(meta["refreshedAt"], 1234);
-        assert_eq!(meta["needsRelogin"], false, "客户端持有有效凭据时登录态是活的");
+        assert_eq!(
+            meta["needsRelogin"], false,
+            "客户端持有有效凭据时登录态是活的"
+        );
         assert_eq!(meta["needsReloginReason"], Value::Null);
 
         // 客户端那一代也过期了：如实回落成账号库的判定。

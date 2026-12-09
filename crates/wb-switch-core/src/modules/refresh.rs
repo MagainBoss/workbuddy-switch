@@ -720,7 +720,10 @@ mod tests {
         assert!(is_definitive_rejection(401, "unauthorized"));
         assert!(is_definitive_rejection(400, "invalid_grant"));
         // 瞬时失败：断网、网关错误、限流、空响应。
-        assert!(!is_definitive_rejection(-1, "error sending request for url"));
+        assert!(!is_definitive_rejection(
+            -1,
+            "error sending request for url"
+        ));
         assert!(!is_definitive_rejection(500, "internal server error"));
         assert!(!is_definitive_rejection(502, "<html>bad gateway</html>"));
         assert!(!is_definitive_rejection(429, "too many requests"));
@@ -787,14 +790,20 @@ mod tests {
             refresh_token: json!({"$wbEncrypted": 1, "envelope": "..."}),
             ..plain_newer.clone()
         };
-        assert_eq!(plan_from_snapshot(&account, &envelope), AuthFilePlan::AppOwned);
+        assert_eq!(
+            plan_from_snapshot(&account, &envelope),
+            AuthFilePlan::AppOwned
+        );
 
         // 别的账号 / 已退出：与本次刷新无关。
         let other_uid = AuthCredentialSnapshot {
             uid: "u-2".to_string(),
             ..plain_newer.clone()
         };
-        assert_eq!(plan_from_snapshot(&account, &other_uid), AuthFilePlan::Ignore);
+        assert_eq!(
+            plan_from_snapshot(&account, &other_uid),
+            AuthFilePlan::Ignore
+        );
         let logged_out = AuthCredentialSnapshot {
             logged_out: true,
             ..plain_newer.clone()
