@@ -270,6 +270,10 @@ pub fn switch_account(
         copy_report = copy;
         sync_report = sync;
     }
+    // 写认证文件前先把「客户端自己续期出来的那一代」记进账号库：WorkBuddy 续期后写的是
+    // 它自己加密的信封，本应用解不开；现在不采纳，下一次把这个账号切回来就只能写入旧明文，
+    // 客户端那条 refresh 链早已被轮转吊销 —— 表现就是刚切过去就掉登录。
+    let _ = auth_file::adopt_client_credentials(variant);
     progress("正在写入认证文件…");
     auth_file::write_account_to_auth_file(&acc, variant)?;
     if restart {

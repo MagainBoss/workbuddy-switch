@@ -7,8 +7,8 @@
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
-use crate::modules::account::{get_str, secret_value};
-use crate::modules::config::{atomic_write, backup_dir, now_ms, utc_iso};
+use crate::modules::account::{get_str, secret_value, upsert_account};
+use crate::modules::config::{atomic_write, backup_dir, norm_ts, now_ms, utc_iso};
 use crate::modules::variant::WbVariant;
 
 /// WorkBuddy 官方认证文件路径（按档位，与 cockpit 一致）。
@@ -47,6 +47,86 @@ pub fn read_auth_file_at(path: &Path) -> Option<Value> {
     }
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// 官方认证文件里当前账号的凭据快照。
+///
+/// 只用于「账号库与客户端谁持有更新一代凭据」的判定：`access_token` / `refresh_token`
+/// 可能是明文串，也可能是 WorkBuddy 5.6 的加密信封对象，调用方必须按形态区分处理。
+#[derive(Debug, Clone)]
+pub struct AuthCredentialSnapshot {
+    pub uid: String,
+    pub access_token: Value,
+    pub refresh_token: Value,
+    pub expires_at: Option<i64>,
+    pub refresh_expires_at: Option<i64>,
+    /// 客户端最后一次写入文件的时间（`auth.lastRefreshTime`）。
+    pub refreshed_at: Option<i64>,
+    /// 退出标记存在时客户端认为未登录：此时文件里的凭据既不该被采纳，也不该被写回。
+    pub logged_out: bool,
+}
+
+/// 读取某档位官方认证文件的凭据快照（不含该账号时返回 None）。
+pub fn credential_snapshot(variant: WbVariant) -> Option<AuthCredentialSnapshot> {
+    credential_snapshot_at(&auth_file_path(variant))
+}
+
+/// 从指定路径读取凭据快照（单测注入临时认证文件用）。
+pub fn credential_snapshot_at(path: &Path) -> Option<AuthCredentialSnapshot> {
+    let root = read_auth_file_at(path)?;
+    let account = root.get("account")?;
+    let uid = get_str(account, "uid").or_else(|| get_str(account, "id"))?;
+    let auth = root.get("auth").cloned().unwrap_or_else(|| json!({}));
+    Some(AuthCredentialSnapshot {
+        uid,
+        access_token: auth.get("accessToken").cloned().unwrap_or(Value::Null),
+        refresh_token: auth.get("refreshToken").cloned().unwrap_or(Value::Null),
+        expires_at: norm_ts(auth.get("expiresAt").or_else(|| root.get("expiresAt"))),
+        refresh_expires_at: norm_ts(
+            auth.get("refreshExpiresAt")
+                .or_else(|| root.get("refreshExpiresAt")),
+        ),
+        refreshed_at: norm_ts(
+            auth.get("lastRefreshTime")
+                .or_else(|| root.get("lastRefreshTime")),
+        ),
+        logged_out: logout_marker_path(path).exists(),
+    })
+}
+
+/// 把认证文件里客户端自己续期出来的那一代凭据记进账号库（切换写回前调用）。
+///
+/// WorkBuddy 客户端续期后会写回**自己加密的信封**：本应用解不开，但必须原样保留，
+/// 否则下一次把该账号写进认证文件时只能用账号库里的旧明文，客户端那条 refresh 链
+/// 已被服务端轮转吊销，用户看到的就是「刚切过去就掉登录」。
+///
+/// 只处理加密信封：明文说明那一代就是账号库自己写的，没有采纳的必要。
+pub fn adopt_client_credentials(variant: WbVariant) -> Option<Value> {
+    let snapshot = credential_snapshot(variant)?;
+    if snapshot.logged_out || !matches!(snapshot.access_token, Value::Object(_)) {
+        return None;
+    }
+    // 按「uid + 档位」定位：两个档位可能各有同 uid 的企业 / 个人记录，按 uid 单查会串档。
+    let mut account = crate::modules::account::load_accounts()
+        .into_iter()
+        .find(|acc| {
+            crate::modules::account::variant_of(acc) == variant
+                && crate::modules::account::get_str(acc, "uid").as_deref()
+                    == Some(snapshot.uid.as_str())
+        })?;
+    let client = json!({
+        "accessToken": snapshot.access_token,
+        "refreshToken": snapshot.refresh_token,
+        "expiresAt": snapshot.expires_at,
+        "refreshExpiresAt": snapshot.refresh_expires_at,
+        "lastRefreshTime": snapshot.refreshed_at,
+    });
+    if account.get("client_auth") == Some(&client) {
+        return None;
+    }
+    account["client_auth"] = client;
+    let _ = upsert_account(&account);
+    Some(account)
 }
 
 /// 切换前备份当前认证文件，返回备份路径。对照 server.py `backup_auth_file`。
@@ -151,13 +231,17 @@ pub fn build_auth_obj(acc: &Value) -> Value {
             "expiresIn".to_string(),
             json!(((expires_at - now) / 1000).max(0)),
         );
-        let refresh_exp = raw
-            .and_then(|r| r.get("refreshExpiresAt"))
+        // refresh token 的有效期以账号库为准：`auth_raw` 里是导入当时的旧值，
+        // 每次续期都会往后滚动，沿用旧值会让客户端以为 refresh 会话已经到期。
+        let refresh_exp = acc
+            .get("refreshExpiresAt")
             .and_then(|v| v.as_i64())
+            .or_else(|| {
+                raw.and_then(|r| r.get("refreshExpiresAt"))
+                    .and_then(|v| v.as_i64())
+            })
             .unwrap_or(expires_at);
-        if !obj.contains_key("refreshExpiresAt") {
-            obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
-        }
+        obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
         obj.insert(
             "refreshExpiresIn".to_string(),
             json!(((refresh_exp - now) / 1000).max(0)),
@@ -168,6 +252,35 @@ pub fn build_auth_obj(acc: &Value) -> Value {
     }
     setdefault(&mut obj, "notBeforePolicy", json!(0));
     setdefault(&mut obj, "sessionState", json!(""));
+    // 客户端自己续期过（`client_auth`，加密信封）时，写回它那一代而不是账号库的明文：
+    // 信封只能由 WorkBuddy 解密，写回旧明文会让客户端那条 refresh 链被服务端吊销。
+    if let Some(client) = acc.get("client_auth").and_then(|v| v.as_object()) {
+        for (from, to) in [
+            ("accessToken", "accessToken"),
+            ("refreshToken", "refreshToken"),
+        ] {
+            if let Some(value) = client.get(from) {
+                obj.insert(to.to_string(), value.clone());
+            }
+        }
+        if let Some(expires_at) = client.get("expiresAt").and_then(|v| v.as_i64()) {
+            obj.insert("expiresAt".to_string(), json!(expires_at));
+            obj.insert(
+                "expiresIn".to_string(),
+                json!(((expires_at - now) / 1000).max(0)),
+            );
+        }
+        if let Some(refresh_exp) = client.get("refreshExpiresAt").and_then(|v| v.as_i64()) {
+            obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
+            obj.insert(
+                "refreshExpiresIn".to_string(),
+                json!(((refresh_exp - now) / 1000).max(0)),
+            );
+        }
+        if let Some(ts) = client.get("lastRefreshTime") {
+            obj.insert("lastRefreshTime".to_string(), ts.clone());
+        }
+    }
     Value::Object(obj)
 }
 
@@ -456,6 +569,90 @@ mod tests {
         let written = read_auth_file_at(&path).unwrap();
         assert_eq!(written["auth"]["accessToken"], "test-access-token");
         assert_eq!(written["allAccounts"].as_array().unwrap().len(), 1);
+    }
+
+    /// 客户端自己续期过（`client_auth` 是它写的加密信封）时，写回客户端那一代：
+    /// 本应用解不开信封，用账号库里的旧明文覆盖会让客户端那条 refresh 链被吊销，
+    /// 用户看到的就是「切过去就掉登录」。
+    #[test]
+    fn auth_write_prefers_client_owned_credentials() {
+        let account = json!({
+            "uid": "u-1",
+            "access_token": "plain-at",
+            "refresh_token": "plain-rt",
+            "expiresAt": 1_000,
+            "refreshExpiresAt": 2_000,
+            "client_auth": {
+                "accessToken": {"$wbEncrypted": 1, "envelope": "enc-at"},
+                "refreshToken": {"$wbEncrypted": 1, "envelope": "enc-rt"},
+                "expiresAt": 3_000,
+                "refreshExpiresAt": 4_000,
+                "lastRefreshTime": 5_000,
+            },
+        });
+
+        let auth = build_auth_obj(&account);
+
+        assert_eq!(auth["accessToken"]["$wbEncrypted"], 1);
+        assert_eq!(auth["accessToken"]["envelope"], "enc-at");
+        assert_eq!(auth["refreshToken"]["envelope"], "enc-rt");
+        assert_eq!(auth["expiresAt"], 3_000);
+        assert_eq!(auth["refreshExpiresAt"], 4_000);
+        assert_eq!(auth["lastRefreshTime"], 5_000);
+    }
+
+    /// refresh token 的有效期按账号库（每次续期都会后滚）而不是导入时的 `auth_raw`：
+    /// 写回旧值会让客户端以为 refresh 会话已经到期而提前重新登录。
+    #[test]
+    fn auth_write_takes_rolling_refresh_expiry_from_account() {
+        let account = json!({
+            "uid": "u-1",
+            "access_token": "at",
+            "refresh_token": "rt",
+            "expiresAt": 1_000,
+            "refreshExpiresAt": 9_000,
+            "auth_raw": {"refreshExpiresAt": 2_000},
+        });
+
+        let auth = build_auth_obj(&account);
+
+        assert_eq!(auth["refreshExpiresAt"], 9_000);
+    }
+
+    /// 凭据快照要能读出当前账号、两枚 token 与退出标记，供刷新侧判断代次。
+    #[test]
+    fn credential_snapshot_reports_uid_tokens_and_logout_marker() {
+        let dir = TempAuthDir::new();
+        let path = dir.auth_path(WbVariant::Ai);
+        std::fs::write(
+            &path,
+            json!({
+                "account": {"uid": "u-ai"},
+                "auth": {
+                    "accessToken": {"$wbEncrypted": 1, "envelope": "enc-at"},
+                    "refreshToken": {"$wbEncrypted": 1, "envelope": "enc-rt"},
+                    "expiresAt": 1786728333000i64,
+                    "refreshExpiresAt": 1789320333000i64,
+                    "lastRefreshTime": 1786728333558i64,
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let snapshot = credential_snapshot_at(&path).expect("认证文件应可解析");
+        assert_eq!(snapshot.uid, "u-ai");
+        assert_eq!(snapshot.access_token["envelope"], "enc-at");
+        assert_eq!(snapshot.refresh_token["envelope"], "enc-rt");
+        assert_eq!(snapshot.expires_at, Some(1786728333000));
+        assert_eq!(snapshot.refresh_expires_at, Some(1789320333000));
+        assert_eq!(snapshot.refreshed_at, Some(1786728333558));
+        assert!(!snapshot.logged_out);
+
+        // 退出标记：客户端认为未登录，凭据不得再被采纳或写回。
+        std::fs::write(dir.marker_path(WbVariant::Ai), "logged-out").unwrap();
+        let snapshot = credential_snapshot_at(&path).unwrap();
+        assert!(snapshot.logged_out);
     }
 
     #[test]

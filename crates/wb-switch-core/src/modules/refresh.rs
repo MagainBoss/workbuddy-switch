@@ -1,16 +1,87 @@
 //! Token 刷新与保活。
 //!
 //! 对照 server.py `refresh_account_token` / `ensure_fresh_token` /
-//! `run_keepalive_cycle`。
+//! `run_keepalive_cycle`。续期口径参考 magpie 社区 WorkBuddy 插件
+//! （`magpie-community/plugins` → `packages/workbuddy`）的保号策略，四条约束：
+//!
+//! 1. **一次只允许一个刷新**：同一账号的续期用跨进程文件锁串行化，拿锁后按账号库
+//!    最新记录判断要不要真的发请求。同一个 refresh token 被两个调用同时消费会触发
+//!    服务端的复用检测，整族 refresh token 直接 `revoked`——这是账号被迫重新登录
+//!    最常见的原因（实测报错 `12153 … invalid_grant: refresh token revoked`）。
+//! 2. **优先采用已经落地的那一代**：WorkBuddy 客户端也会续期，谁先写谁生效。刷新前
+//!    先看认证文件里是不是已经是一代更新的凭据，是就直接采纳，不再消耗 refresh token。
+//! 3. **只有服务端明确拒绝才判定掉登录**：网络错误、网关 5xx、429 等瞬时失败保留旧
+//!    token（旧 access token 在其有效期内仍可用），只记错误并按指数退避重试。
+//! 4. **刷新成功后反向写回认证文件**：账号就是官方客户端当前登录账号时，把新 token
+//!    写回 `workbuddy-desktop.info`，避免客户端拿着被轮转掉的旧 refresh token 续期
+//!    而被踢下线。
+//!
+//! 客户端自己续期出来的加密信封（WorkBuddy 5.6+）本应用解不开，只能原样留档
+//! （账号记录的 `client_auth`），切号时写回；此时不以本进程的明文刷新它，也不据此
+//! 判定掉登录——那条链的持有者是客户端。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
 
-use crate::modules::account::{build_auth_headers, upsert_account};
-use crate::modules::config::{http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard};
+use crate::modules::account::{
+    account_display_name, build_auth_headers, find_account, get_str, is_envelope, upsert_account,
+    variant_of,
+};
+use crate::modules::auth_file::{self, AuthCredentialSnapshot};
+use crate::modules::config::{
+    http_request, load_checkin_config, norm_ts, now_ms, store_dir, RunFlagGuard,
+};
+use crate::modules::session_link::{try_lock_file, FileLock, LockError};
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// 单账号刷新锁的最长等待：正常一次续期 1s 上下，20s 足够覆盖并发调用里最慢的那次。
+const REFRESH_LOCK_WAIT: Duration = Duration::from_secs(20);
+const REFRESH_LOCK_POLL: Duration = Duration::from_millis(50);
+/// 瞬时失败的退避上限：1 分钟起翻倍，封顶 1 小时（magpie 同款节奏）。
+const MAX_BACKOFF_MS: i64 = 60 * 60 * 1000;
+
+/// 一次续期尝试的结局，供保活与切号流程如实汇报。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// 续期成功，账号库已换新 token。
+    Refreshed,
+    /// 库里（或认证文件里）已经是一代更新的凭据，本次没有消耗 refresh token。
+    AlreadyFresh,
+    /// 最新一代凭据由官方客户端持有（加密信封），本进程不碰。
+    AppOwned,
+    /// 服务端明确拒绝：refresh token 已失效 / 被吊销，只能重新登录。
+    Rejected,
+    /// 瞬时失败（网络、网关、限流、响应异常），旧 token 继续用。
+    Transient,
+    /// 没有可用的明文 refresh token（加密信封态或历史脏数据）。
+    MissingRefreshToken,
+    /// 另一个进程正在刷新同一账号，本次直接让出。
+    LockBusy,
+}
+
+impl RefreshOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Refreshed => "ok",
+            Self::AlreadyFresh => "already_fresh",
+            Self::AppOwned => "app_owned",
+            Self::Rejected => "rejected",
+            Self::Transient => "transient",
+            Self::MissingRefreshToken => "missing_rt",
+            Self::LockBusy => "lock_busy",
+        }
+    }
+
+    /// 是否已验证 refresh token 真的不可用了（只有这种才允许打断切换到重新登录）。
+    pub fn is_rejected(self) -> bool {
+        matches!(self, Self::Rejected)
+    }
+}
 
 /// 刷新接口 URL：域名与路径前缀都按账号自身档位选（缺档位字段 → 国内版，零回归）。
 fn refresh_url(account: &Value) -> String {
@@ -35,42 +106,340 @@ fn refresh_headers(account: &Value, refresh_token: &str) -> HashMap<String, Stri
     headers
 }
 
-/// 刷新单账号 token（POST /v2/plugin/auth/token/refresh），成功则落盘并返回新账号。
+// ---------------------------------------------------------------------------
+// 失败判定与退避（纯函数：口径固定下来才能被单测钉住）
+// ---------------------------------------------------------------------------
+
+/// 服务端是否**明确**表示这条 refresh 会话已经不可用。
 ///
-/// 刷新失败（refresh token 失效等）时给账号标记 needs_relogin，避免无限重试。
-pub async fn refresh_account_token(mut account: Value) -> Value {
-    let previous_access_token = account
-        .get("access_token")
-        .and_then(|value| value.as_str())
-        .map(str::to_string);
-    let rt = account
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-    if rt.is_empty() {
-        account["needs_relogin"] = json!(true);
-        account["needs_relogin_reason"] = json!("缺少 refresh token，无法刷新，需重新登录");
-        let _ = upsert_account(&account);
-        return account;
+/// 只有命中这些信号才允许标记「需重新登录」（与 magpie 的口径一致）：
+/// refresh token 被拒（401 / 12153 / `invalid_grant` / `revoked`）。
+/// 网络错误（code -1）、网关 5xx、429 一律按瞬时失败处理——把它们当成掉登录会让
+/// 一次断网就把整个账号库标红。
+fn is_definitive_rejection(code: i64, message: &str) -> bool {
+    if matches!(code, 401 | 12153) {
+        return true;
+    }
+    let message = message.to_ascii_lowercase();
+    [
+        "invalid_grant",
+        "invalid_token",
+        "refresh token revoked",
+        "invalid refresh token",
+        "token has been revoked",
+        "session doesn't have required client",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+/// 第 `failures` 次瞬时失败后要等多久再试：1 分钟起逐次翻倍，封顶 [`MAX_BACKOFF_MS`]。
+fn backoff_delay_ms(failures: i64) -> i64 {
+    let exponent = failures.clamp(1, 7) as u32 - 1;
+    (60_000i64 << exponent).min(MAX_BACKOFF_MS)
+}
+
+/// 是否还在失败退避窗口内。
+fn backoff_active(account: &Value) -> bool {
+    account
+        .get("next_refresh_at")
+        .and_then(Value::as_i64)
+        .is_some_and(|at| at > now_ms())
+}
+
+/// 记一次瞬时失败：不碰 token，只叠加失败次数与下一次可重试时间。
+fn record_transient_failure(account: &mut Value, message: &str) {
+    let failures = account
+        .get("refresh_failures")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        + 1;
+    let now = now_ms();
+    account["refresh_failures"] = json!(failures);
+    account["last_refresh_error"] = json!(message);
+    account["last_refresh_error_at"] = json!(now);
+    account["next_refresh_at"] = json!(now + backoff_delay_ms(failures));
+}
+
+/// 清掉全部刷新侧的临时状态（成功 / 采纳 / 重新登录后都不该留着）。
+fn clear_refresh_marks(account: &mut Value) {
+    if let Some(map) = account.as_object_mut() {
+        for key in [
+            "needs_relogin",
+            "needs_relogin_reason",
+            "refresh_failures",
+            "last_refresh_error",
+            "last_refresh_error_at",
+            "next_refresh_at",
+        ] {
+            map.remove(key);
+        }
+    }
+}
+
+/// 两代凭据是否相同（token 可能是明文串，也可能是加密信封对象，一律按值比较）。
+fn same_generation(left: &Value, right: &Value) -> bool {
+    left.get("access_token") == right.get("access_token")
+        && left.get("refresh_token") == right.get("refresh_token")
+}
+
+/// 明文 refresh token；信封态 / 空值返回 None。
+fn plain_refresh_token(account: &Value) -> Option<String> {
+    get_str(account, "refresh_token")
+}
+
+// ---------------------------------------------------------------------------
+// 与官方认证文件对齐
+// ---------------------------------------------------------------------------
+
+/// 认证文件相对账号库的处置方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthFilePlan {
+    /// 采纳文件里更新的一代明文凭据。
+    Adopt,
+    /// 文件里是客户端自己续期出来的加密信封：只能由客户端续期。
+    AppOwned,
+    /// 与账号库同一代、属于别的账号、或文件里那一代更旧：不做处理。
+    Ignore,
+}
+
+/// 判定要不要采纳认证文件里的那一代凭据。
+///
+/// 采纳的必要条件是「文件那一代更新」：客户端在切换之后自行续期过，账号库里的
+/// refresh token 已经被轮转掉，再去刷新只会换来一次 `revoked`。
+fn plan_from_snapshot(account: &Value, snapshot: &AuthCredentialSnapshot) -> AuthFilePlan {
+    if snapshot.logged_out {
+        return AuthFilePlan::Ignore;
+    }
+    if get_str(account, "uid").as_deref() != Some(snapshot.uid.as_str()) {
+        return AuthFilePlan::Ignore;
+    }
+    if snapshot.access_token == account.get("access_token").cloned().unwrap_or(Value::Null) {
+        return AuthFilePlan::Ignore;
+    }
+    let file_ts = snapshot.refreshed_at.unwrap_or(0);
+    let store_ts = norm_ts(account.get("refreshedAt")).unwrap_or(0);
+    if file_ts <= store_ts {
+        return AuthFilePlan::Ignore;
+    }
+    let plain_access = matches!(&snapshot.access_token, Value::String(s) if !s.trim().is_empty());
+    let plain_refresh = matches!(&snapshot.refresh_token, Value::String(s) if !s.trim().is_empty());
+    if plain_access && plain_refresh {
+        AuthFilePlan::Adopt
+    } else {
+        AuthFilePlan::AppOwned
+    }
+}
+
+/// 把认证文件里更新的一代凭据对齐进账号记录（调用方必须持有刷新锁）。
+fn adopt_from_auth_file(account: &mut Value) -> AuthFilePlan {
+    let Some(snapshot) = auth_file::credential_snapshot(variant_of(account)) else {
+        return AuthFilePlan::Ignore;
+    };
+    let plan = plan_from_snapshot(account, &snapshot);
+    match plan {
+        AuthFilePlan::Adopt => {
+            let (Value::String(at), Value::String(rt)) =
+                (&snapshot.access_token, &snapshot.refresh_token)
+            else {
+                return AuthFilePlan::Ignore;
+            };
+            account["access_token"] = json!(at);
+            account["refresh_token"] = json!(rt);
+            if let Some(expires_at) = snapshot.expires_at {
+                account["expiresAt"] = json!(expires_at);
+            }
+            if let Some(refresh_exp) = snapshot.refresh_expires_at.or(snapshot.expires_at) {
+                account["refreshExpiresAt"] = json!(refresh_exp);
+            }
+            account["refreshedAt"] = json!(snapshot.refreshed_at.unwrap_or_else(now_ms));
+            // 明文一代重新成为唯一真源，客户端信封代的留档作废。
+            if let Some(map) = account.as_object_mut() {
+                map.remove("client_auth");
+            }
+            clear_refresh_marks(account);
+            let _ = upsert_account(account);
+        }
+        AuthFilePlan::AppOwned => {
+            // 解不开的信封也要留住：切号时原样写回，客户端才不会掉登录。
+            let client = json!({
+                "accessToken": snapshot.access_token,
+                "refreshToken": snapshot.refresh_token,
+                "expiresAt": snapshot.expires_at,
+                "refreshExpiresAt": snapshot.refresh_expires_at,
+                "lastRefreshTime": snapshot.refreshed_at,
+            });
+            if account.get("client_auth") != Some(&client) {
+                account["client_auth"] = client;
+                let _ = upsert_account(account);
+            }
+        }
+        AuthFilePlan::Ignore => {}
+    }
+    plan
+}
+
+/// 刷新成功后是否要把新 token 写回认证文件：该账号就是客户端当前登录账号，
+/// 且文件里仍是**我们刚消费掉的那一代**（客户端没抢先续期，否则不能拿明文覆盖信封）。
+fn should_write_back(
+    account: &Value,
+    snapshot: &AuthCredentialSnapshot,
+    previous_access_token: Option<&Value>,
+) -> bool {
+    if snapshot.logged_out {
+        return false;
+    }
+    if get_str(account, "uid").as_deref() != Some(snapshot.uid.as_str()) {
+        return false;
+    }
+    match previous_access_token {
+        Some(previous) => snapshot.access_token == *previous,
+        None => snapshot.access_token.is_null(),
+    }
+}
+
+/// 把刷新后的新 token 写回官方认证文件（best-effort，失败不影响账号库）。
+fn write_back_to_auth_file(account: &Value, previous_access_token: Option<&Value>) -> bool {
+    let variant = variant_of(account);
+    let Some(snapshot) = auth_file::credential_snapshot(variant) else {
+        return false;
+    };
+    if !should_write_back(account, &snapshot, previous_access_token) {
+        return false;
+    }
+    match auth_file::write_account_to_auth_file(account, variant) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("[refresh] 新 token 写回认证文件失败：{error}");
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 单账号刷新锁
+// ---------------------------------------------------------------------------
+
+/// 单账号刷新锁的持有状态。
+enum RefreshLock {
+    Held(FileLock),
+    /// 无法建立互斥（锁目录不可写等）：退化为无锁执行，别把账号永久卡死。
+    Degraded,
+    /// 另一个进程持有锁且等待超时。
+    Busy,
+}
+
+/// 刷新锁文件路径：一账号一把，文件名只保留安全字符。
+fn refresh_lock_path(account_id: Option<&str>) -> PathBuf {
+    let key: String = account_id
+        .unwrap_or("unknown")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    store_dir()
+        .join("locks")
+        .join(format!("account-refresh-{key}.lock"))
+}
+
+/// 取某账号的刷新锁：有界等待，超时即让出（本次不消耗 refresh token）。
+async fn acquire_refresh_lock(account_id: Option<&str>) -> RefreshLock {
+    let path = refresh_lock_path(account_id);
+    let deadline = Instant::now() + REFRESH_LOCK_WAIT;
+    loop {
+        match try_lock_file(&path) {
+            Ok(lock) => return RefreshLock::Held(lock),
+            Err(LockError::Busy) => {
+                if Instant::now() >= deadline {
+                    return RefreshLock::Busy;
+                }
+                tokio::time::sleep(REFRESH_LOCK_POLL).await;
+            }
+            Err(LockError::Unavailable(reason)) => {
+                eprintln!("[refresh] 刷新锁不可用（{reason}），本次不串行化续期");
+                return RefreshLock::Degraded;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 刷新主流程
+// ---------------------------------------------------------------------------
+
+/// 续期单账号并返回结局（保活 / 切号流程需要区分成功、客户端持有、瞬时失败）。
+pub async fn refresh_account_token_with_outcome(account: Value) -> (Value, RefreshOutcome) {
+    let account_id = get_str(&account, "id").or_else(|| get_str(&account, "uid"));
+    let _lock = match acquire_refresh_lock(account_id.as_deref()).await {
+        RefreshLock::Held(lock) => Some(lock),
+        RefreshLock::Degraded => None,
+        RefreshLock::Busy => {
+            // 另一个进程正在续期：这次不能用同一枚 refresh token，读回它落盘的结果。
+            let latest = account_id
+                .as_deref()
+                .and_then(find_account)
+                .unwrap_or(account);
+            return (latest, RefreshOutcome::LockBusy);
+        }
+    };
+
+    // 拿锁后以账号库里的最新记录为准：等待锁期间别的调用可能已经刷过。
+    let mut current = account_id
+        .as_deref()
+        .and_then(find_account)
+        .unwrap_or_else(|| account.clone());
+    if !same_generation(&current, &account) {
+        return (current, RefreshOutcome::AlreadyFresh);
+    }
+    match adopt_from_auth_file(&mut current) {
+        AuthFilePlan::Adopt => return (current, RefreshOutcome::AlreadyFresh),
+        AuthFilePlan::AppOwned => return (current, RefreshOutcome::AppOwned),
+        AuthFilePlan::Ignore => {}
     }
 
-    let headers = refresh_headers(&account, &rt);
+    let previous_access_token = current.get("access_token").cloned();
+    let Some(rt) = plain_refresh_token(&current) else {
+        current["needs_relogin"] = json!(true);
+        current["needs_relogin_reason"] = json!(if is_envelope(&current, "access_token") {
+            "该账号凭据为 WorkBuddy 加密信封态，无法由本应用续期；切换不受影响，重新扫码登录可恢复签到 / 积分等功能"
+        } else {
+            "缺少 refresh token，无法刷新，需重新登录"
+        });
+        let _ = upsert_account(&current);
+        return (current, RefreshOutcome::MissingRefreshToken);
+    };
+
+    let headers = refresh_headers(&current, &rt);
     // 刷新必须走账号自身档位的域名：把国际版 token 打到国内网关等于登录失效。
-    let url = refresh_url(&account);
+    let url = refresh_url(&current);
     let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
-    let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let code = resp.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    let message = resp
+        .get("message")
+        .or_else(|| resp.get("msg"))
+        .and_then(Value::as_str)
+        .unwrap_or("未知错误")
+        .to_string();
     if code != 0 && code != 200 {
-        account["needs_relogin"] = json!(true);
-        account["needs_relogin_reason"] = json!(format!(
-            "刷新失败(code={code}): {}",
-            resp.get("message")
-                .or_else(|| resp.get("msg"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("未知错误")
-        ));
-        let _ = upsert_account(&account);
-        return account;
+        if is_definitive_rejection(code, &message) {
+            current["needs_relogin"] = json!(true);
+            current["needs_relogin_reason"] = json!(format!("刷新失败(code={code}): {message}"));
+            if let Some(map) = current.as_object_mut() {
+                for key in ["next_refresh_at", "refresh_failures"] {
+                    map.remove(key);
+                }
+            }
+            let _ = upsert_account(&current);
+            return (current, RefreshOutcome::Rejected);
+        }
+        record_transient_failure(&mut current, &format!("刷新失败(code={code}): {message}"));
+        let _ = upsert_account(&current);
+        return (current, RefreshOutcome::Transient);
     }
 
     let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
@@ -80,19 +449,20 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
         .or_else(|| data.get("access_token").and_then(|v| v.as_str()))
         .map(|s| s.to_string());
     let Some(new_at) = new_at else {
-        account["needs_relogin"] = json!(true);
-        account["needs_relogin_reason"] = json!("刷新响应缺少 accessToken");
-        let _ = upsert_account(&account);
-        return account;
+        // 200 却没有新 token 属于协议异常：按瞬时失败处理，旧 token 继续用，
+        // 不因此把账号判成掉登录。
+        record_transient_failure(&mut current, "刷新响应缺少 accessToken");
+        let _ = upsert_account(&current);
+        return (current, RefreshOutcome::Transient);
     };
 
-    account["access_token"] = json!(new_at);
+    current["access_token"] = json!(new_at);
     if let Some(new_rt) = data
         .get("refreshToken")
         .and_then(|v| v.as_str())
         .or_else(|| data.get("refresh_token").and_then(|v| v.as_str()))
     {
-        account["refresh_token"] = json!(new_rt);
+        current["refresh_token"] = json!(new_rt);
     }
     // 官方接口只返回相对 expiresIn（秒），需换算为绝对时间戳
     let new_exp = norm_ts(data.get("expiresAt").or_else(|| data.get("expires_at")));
@@ -104,10 +474,10 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
             .map(|e| now_ms() + e * 1000),
     };
     if let Some(v) = new_exp {
-        account["expiresAt"] = json!(v);
+        current["expiresAt"] = json!(v);
     }
     let fallback_rt_exp = norm_ts(
-        account
+        current
             .get("auth_raw")
             .and_then(|a| a.get("refreshExpiresAt")),
     );
@@ -126,27 +496,41 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
             .map(|e| now_ms() + e * 1000),
     };
     if let Some(v) = new_rt_exp {
-        account["refreshExpiresAt"] = json!(v);
+        current["refreshExpiresAt"] = json!(v);
     }
-    account["refreshedAt"] = json!(now_ms());
-    let map = account.as_object_mut().unwrap();
-    map.remove("needs_relogin");
-    map.remove("needs_relogin_reason");
-    let _ = upsert_account(&account);
+    current["refreshedAt"] = json!(now_ms());
+    // 账号库这一代重新成为唯一真源：客户端信封代的留档作废（新 token 会写回认证文件）。
+    if let Some(map) = current.as_object_mut() {
+        map.remove("client_auth");
+    }
+    clear_refresh_marks(&mut current);
+    let _ = upsert_account(&current);
+    write_back_to_auth_file(&current, previous_access_token.as_ref());
     // Windows 不执行 apiKeyHelper；当前 CLI 账号刷新后同步 settings env。
     // 同步失败不阻断 WorkBuddy 保活；状态接口会根据 settings 与账号库是否
     // 一致显示“待同步”，避免把认证配置错误混入账号数据。
     if cfg!(windows) {
         let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(
-            &account,
-            previous_access_token.as_deref(),
+            &current,
+            previous_access_token.as_ref().and_then(|v| v.as_str()),
         );
     }
-    account
+    (current, RefreshOutcome::Refreshed)
+}
+
+/// 刷新单账号 token（POST /v2/plugin/auth/token/refresh），成功则落盘并返回新账号。
+///
+/// 刷新失败时只有「服务端明确拒绝」才标记 needs_relogin；瞬时失败按退避重试。
+pub async fn refresh_account_token(account: Value) -> Value {
+    refresh_account_token_with_outcome(account).await.0
 }
 
 /// 惰性刷新：expiresAt 缺失或剩余 < lazy_refresh_hours 则刷新。返回最新账号。
 pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
+    // 已经在失败退避窗口里：这次不发请求，旧 token 继续用。
+    if backoff_active(&account) {
+        return account;
+    }
     let lazy_h = cfg
         .get("lazy_refresh_hours")
         .and_then(|v| v.as_i64())
@@ -167,6 +551,45 @@ pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
     account
 }
 
+/// 切号前把目标账号的凭据对齐到最新一代（宿主在写认证文件前调用）。
+///
+/// 目的是让写进认证文件的那一代 token 就是「当前唯一活着的一代」：客户端启动后拿
+/// 被轮转掉的 refresh token 续期会被服务端拒绝，用户看到的就是刚切过去就掉登录。
+///
+/// 只有一种情况返回 `Err`：服务端明确拒绝（refresh token 已吊销）且 access token
+/// 已经过期——此时写进去必然立刻掉线，不如让用户先重新扫码登录。
+pub async fn prepare_account_for_switch(account_id: &str) -> Result<Value, String> {
+    let account = find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
+    let cfg = load_checkin_config();
+    let fresh = ensure_fresh_token(account, &cfg).await;
+    let rejected = fresh.get("needs_relogin").and_then(Value::as_bool) == Some(true);
+    let access_expired = fresh
+        .get("expiresAt")
+        .and_then(Value::as_i64)
+        .is_some_and(|exp| exp <= now_ms());
+    // 凭据由客户端持有的账号不在此拦截：信封只能原样写回，写回才有登录态。
+    let client_owned = fresh
+        .get("client_auth")
+        .map(Value::is_object)
+        .unwrap_or(false);
+    // 除了服务端明确拒绝，没有可续期的 refresh token 同样是「写进去必然掉线」。
+    let cannot_renew = plain_refresh_token(&fresh).is_none();
+    if (rejected || cannot_renew)
+        && access_expired
+        && !client_owned
+        && !is_envelope(&fresh, "access_token")
+    {
+        return Err(format!(
+            "该账号登录态已失效（{}），切过去会立刻掉线；请先重新扫码登录该账号",
+            fresh
+                .get("needs_relogin_reason")
+                .and_then(Value::as_str)
+                .unwrap_or("refresh token 已被吊销")
+        ));
+    }
+    Ok(fresh)
+}
+
 /// 保活检查：每天由后台循环调用一次，默认（keepalive_days <= 0）无条件刷新
 /// 全部带 refresh token 的账号；keepalive_days > 0 时仅刷新剩余不足该天数的账号。
 ///
@@ -185,7 +608,7 @@ pub async fn run_keepalive_cycle() -> Value {
     let accounts = crate::modules::account::load_accounts();
     let total = accounts.len();
     let mut results: Vec<Value> = Vec::new();
-    for mut acc in accounts {
+    for acc in accounts {
         let exp = acc.get("expiresAt").and_then(|v| v.as_i64());
         let stale = keep_days <= 0
             || match exp {
@@ -195,31 +618,31 @@ pub async fn run_keepalive_cycle() -> Value {
         if !stale {
             continue;
         }
-        if acc
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .is_empty()
-        {
-            acc["needs_relogin"] = json!(true);
-            acc["needs_relogin_reason"] = json!("缺少 refresh token，无法保活，需重新登录");
-            let _ = upsert_account(&acc);
+        if plain_refresh_token(&acc).is_none() {
+            let mut marked = acc.clone();
+            marked["needs_relogin"] = json!(true);
+            marked["needs_relogin_reason"] = json!(if is_envelope(&marked, "access_token") {
+                "该账号凭据为 WorkBuddy 加密信封态，无法由本应用续期；切换不受影响，重新扫码登录可恢复签到 / 积分等功能"
+            } else {
+                "缺少 refresh token，无法保活，需重新登录"
+            });
+            let _ = upsert_account(&marked);
             results.push(json!({
-                "email": crate::modules::account::account_display_name(&acc),
-                "status": "missing_rt",
+                "email": account_display_name(&marked),
+                "status": RefreshOutcome::MissingRefreshToken.as_str(),
             }));
             continue;
         }
-        let fresh = refresh_account_token(acc).await;
-        let failed = fresh.get("needs_relogin").and_then(|v| v.as_bool()) == Some(true);
+        let (fresh, outcome) = refresh_account_token_with_outcome(acc).await;
+        let error = fresh
+            .get("needs_relogin_reason")
+            .or_else(|| fresh.get("last_refresh_error"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         results.push(json!({
-            "email": crate::modules::account::account_display_name(&fresh),
-            "status": if failed { "failed" } else { "ok" },
-            "error": if failed {
-                fresh.get("needs_relogin_reason").and_then(|v| v.as_str()).map(|s| s.to_string())
-            } else {
-                None
-            },
+            "email": account_display_name(&fresh),
+            "status": outcome.as_str(),
+            "error": error,
         }));
     }
     json!({"checked": total, "refreshed": results})
@@ -284,5 +707,192 @@ mod tests {
             // 刷新不带 platform 查询参数/头：官方刷新同样不带（research §2 已推翻旧假设）。
             assert!(!headers.contains_key("platform"));
         }
+    }
+
+    /// 只有服务端明确拒绝才允许判定掉登录：网络错误与限流不能被当成凭据失效。
+    #[test]
+    fn only_explicit_rejection_counts_as_signed_out() {
+        // 线上实测：闲置后 refresh token 被服务端吊销。
+        assert!(is_definitive_rejection(
+            12153,
+            "12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)"
+        ));
+        assert!(is_definitive_rejection(401, "unauthorized"));
+        assert!(is_definitive_rejection(400, "invalid_grant"));
+        // 瞬时失败：断网、网关错误、限流、空响应。
+        assert!(!is_definitive_rejection(-1, "error sending request for url"));
+        assert!(!is_definitive_rejection(500, "internal server error"));
+        assert!(!is_definitive_rejection(502, "<html>bad gateway</html>"));
+        assert!(!is_definitive_rejection(429, "too many requests"));
+        assert!(!is_definitive_rejection(0, ""));
+    }
+
+    /// 退避按 1 分钟起翻倍并封顶，避免瞬时失败后要么立刻重试、要么永久放弃。
+    #[test]
+    fn transient_failures_back_off_exponentially_and_cap() {
+        assert_eq!(backoff_delay_ms(1), 60_000);
+        assert_eq!(backoff_delay_ms(2), 120_000);
+        assert_eq!(backoff_delay_ms(3), 240_000);
+        assert_eq!(backoff_delay_ms(7), MAX_BACKOFF_MS);
+        assert_eq!(backoff_delay_ms(99), MAX_BACKOFF_MS);
+
+        let mut account = json!({"access_token": "at", "refresh_token": "rt"});
+        record_transient_failure(&mut account, "断网");
+        assert_eq!(account["refresh_failures"], 1);
+        assert_eq!(account["last_refresh_error"], "断网");
+        assert!(backoff_active(&account));
+        // 瞬时失败不得改动凭据，也不得判定掉登录。
+        assert_eq!(account["access_token"], "at");
+        assert!(account.get("needs_relogin").is_none());
+
+        clear_refresh_marks(&mut account);
+        assert!(!backoff_active(&account));
+        assert!(account.get("refresh_failures").is_none());
+    }
+
+    /// 认证文件里若是客户端新续期出来的明文一代，采纳；更旧的一代则不采纳。
+    #[test]
+    fn adopt_plan_follows_the_newer_generation() {
+        let account = json!({
+            "uid": "u-1",
+            "access_token": "at-store",
+            "refresh_token": "rt-store",
+            "refreshedAt": 1_000_000_000_000i64,
+        });
+        let plain_newer = AuthCredentialSnapshot {
+            uid: "u-1".to_string(),
+            access_token: json!("at-file"),
+            refresh_token: json!("rt-file"),
+            expires_at: Some(2_000_000_000_000),
+            refresh_expires_at: Some(3_000_000_000_000),
+            refreshed_at: Some(2_000_000_000_000),
+            logged_out: false,
+        };
+        assert_eq!(
+            plan_from_snapshot(&account, &plain_newer),
+            AuthFilePlan::Adopt,
+            "文件那一代更新时必须采纳，否则会拿被轮转掉的 refresh token 去刷新"
+        );
+
+        // 文件更旧（客户端还没续期过）：账号库才是真源。
+        let stale = AuthCredentialSnapshot {
+            refreshed_at: Some(500_000_000_000),
+            ..plain_newer.clone()
+        };
+        assert_eq!(plan_from_snapshot(&account, &stale), AuthFilePlan::Ignore);
+
+        // 加密信封：解不开，只能由客户端续期，但要留档。
+        let envelope = AuthCredentialSnapshot {
+            access_token: json!({"$wbEncrypted": 1, "envelope": "..."}),
+            refresh_token: json!({"$wbEncrypted": 1, "envelope": "..."}),
+            ..plain_newer.clone()
+        };
+        assert_eq!(plan_from_snapshot(&account, &envelope), AuthFilePlan::AppOwned);
+
+        // 别的账号 / 已退出：与本次刷新无关。
+        let other_uid = AuthCredentialSnapshot {
+            uid: "u-2".to_string(),
+            ..plain_newer.clone()
+        };
+        assert_eq!(plan_from_snapshot(&account, &other_uid), AuthFilePlan::Ignore);
+        let logged_out = AuthCredentialSnapshot {
+            logged_out: true,
+            ..plain_newer.clone()
+        };
+        assert_eq!(
+            plan_from_snapshot(&account, &logged_out),
+            AuthFilePlan::Ignore
+        );
+
+        // 同一代（切换时由本应用写入）不需要任何对齐动作。
+        let same = AuthCredentialSnapshot {
+            access_token: json!("at-store"),
+            refresh_token: json!("rt-store"),
+            ..plain_newer.clone()
+        };
+        assert_eq!(plan_from_snapshot(&account, &same), AuthFilePlan::Ignore);
+    }
+
+    /// 写回只发生「文件里还是我们刚消费掉的那一代」时：客户端抢先续期后不能拿明文覆盖信封。
+    #[test]
+    fn write_back_only_when_auth_file_still_holds_consumed_generation() {
+        let account = json!({"uid": "u-1", "access_token": "at-new", "refresh_token": "rt-new"});
+        let snapshot = AuthCredentialSnapshot {
+            uid: "u-1".to_string(),
+            access_token: json!("at-old"),
+            refresh_token: json!("rt-old"),
+            expires_at: None,
+            refresh_expires_at: None,
+            refreshed_at: Some(10),
+            logged_out: false,
+        };
+        assert!(should_write_back(
+            &account,
+            &snapshot,
+            Some(&json!("at-old"))
+        ));
+
+        // 客户端已经换成它自己的一代（信封）：不能覆盖。
+        let client_owned = AuthCredentialSnapshot {
+            access_token: json!({"$wbEncrypted": 1, "envelope": "..."}),
+            ..snapshot.clone()
+        };
+        assert!(!should_write_back(
+            &account,
+            &client_owned,
+            Some(&json!("at-old"))
+        ));
+
+        // 文件里已经是新 token（另一次刷新先写回）：无需重复写。
+        let already_new = AuthCredentialSnapshot {
+            access_token: json!("at-new"),
+            ..snapshot.clone()
+        };
+        assert!(!should_write_back(
+            &account,
+            &already_new,
+            Some(&json!("at-old"))
+        ));
+
+        // 退出标记存在：不写回，避免把用户已经退出的账号偷偷登回来。
+        let logged_out = AuthCredentialSnapshot {
+            logged_out: true,
+            ..snapshot.clone()
+        };
+        assert!(!should_write_back(
+            &account,
+            &logged_out,
+            Some(&json!("at-old"))
+        ));
+
+        // 文件当前是别的账号：与本次刷新无关。
+        let other = AuthCredentialSnapshot {
+            uid: "u-9".to_string(),
+            ..snapshot.clone()
+        };
+        assert!(!should_write_back(&account, &other, Some(&json!("at-old"))));
+    }
+
+    /// 拿锁后若库里已经换过一代，就不能再用旧快照里的 refresh token 续期。
+    #[test]
+    fn generation_comparison_detects_rotation() {
+        let snapshot = json!({"access_token": "at-1", "refresh_token": "rt-1"});
+        assert!(same_generation(&snapshot, &snapshot.clone()));
+        let rotated = json!({"access_token": "at-2", "refresh_token": "rt-2"});
+        assert!(!same_generation(&snapshot, &rotated));
+        // 只轮转 refresh token 也算换了一代。
+        let rt_only = json!({"access_token": "at-1", "refresh_token": "rt-2"});
+        assert!(!same_generation(&snapshot, &rt_only));
+    }
+
+    #[test]
+    fn refresh_lock_path_is_per_account_and_filename_safe() {
+        let a = refresh_lock_path(Some("account-a"));
+        let b = refresh_lock_path(Some("account-b"));
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().contains("locks"));
+        let weird = refresh_lock_path(Some("../../etc/passwd"));
+        let name = weird.file_name().unwrap().to_string_lossy().to_string();
+        assert!(!name.contains('/') && !name.contains('\\'), "{name}");
     }
 }

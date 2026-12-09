@@ -588,9 +588,18 @@ pub async fn switch_account(
     // 入参形状由 core 校验（缺 groupId / previewToken / mode 一律拒绝）；这里只做透传，
     // 不在命令层做业务判定。
     let sync_selections = session::parse_sync_selections(sync_selections.as_ref())?;
+    let progress_app = app.clone();
     let progress: switch::ProgressFn = Box::new(move |message| {
-        let _ = app.emit("switch-progress", json!({ "message": message }));
+        let _ = progress_app.emit("switch-progress", json!({ "message": message }));
     });
+    // 切号前先把目标账号的凭据对齐到最新一代（详见 refresh::prepare_account_for_switch）：
+    // 写进认证文件的那一代必须是唯一活着的一代，否则客户端启动后拿被轮转掉的 refresh
+    // token 续期会被拒绝，用户看到的就是刚切过去就掉登录。
+    let _ = app.emit(
+        "switch-progress",
+        json!({ "message": "正在校验目标账号登录态…" }),
+    );
+    refresh::prepare_account_for_switch(&account_id).await?;
     tauri::async_runtime::spawn_blocking(move || {
         switch::switch_account(
             Some(&progress),
