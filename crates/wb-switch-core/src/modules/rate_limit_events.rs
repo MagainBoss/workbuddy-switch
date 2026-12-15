@@ -257,7 +257,10 @@ struct IngestContext<'a> {
 impl IngestContext<'_> {
     /// 真实运行环境（读真实账号库与真实状态文件）。
     fn real() -> IngestContext<'static> {
-        let mut source_roots = vec![(home_dir().join(limits::CLI_DATA_DIR), HookSource::Cli)];
+        let mut source_roots = vec![(
+            crate::modules::config::codebuddy_config_dir(),
+            HookSource::Cli,
+        )];
         source_roots.extend(
             WbVariant::ALL
                 .into_iter()

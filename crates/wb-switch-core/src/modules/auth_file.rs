@@ -6,14 +6,69 @@
 
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use crate::modules::account::{get_str, secret_value, upsert_account};
-use crate::modules::config::{atomic_write, backup_dir, norm_ts, now_ms, utc_iso};
+use crate::modules::account::{get_str, load_accounts, secret_value, upsert_account, variant_of};
+use crate::modules::config::{
+    atomic_write_with_default_mode, backup_dir, norm_ts, now_ms, utc_iso,
+};
 use crate::modules::variant::WbVariant;
+
+/// 与官方 App（proper-lockfile）争用认证文件的等待上限与陈旧阈值。
+const APP_LOCK_WAIT: Duration = Duration::from_secs(2);
+const APP_LOCK_STALE: Duration = Duration::from_secs(10);
+const APP_LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// WorkBuddy 官方认证文件路径（按档位，与 cockpit 一致）。
 pub fn auth_file_path(variant: WbVariant) -> PathBuf {
     variant.auth_file_path()
+}
+
+/// 与官方 App 同名的目录锁 `.<文件名>.workbuddy.lock`：App 用 proper-lockfile 维护它。
+///
+/// 写入认证文件前先拿到这把锁，避免和运行中的 App 并发刷新 / 写盘互相踩踏；陈旧目录
+/// （超过 10 秒）按 App 同款策略接管。Drop 时删除锁目录。
+struct AppAuthLock {
+    dir: PathBuf,
+}
+
+impl Drop for AppAuthLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+fn acquire_app_auth_lock(auth_path: &Path) -> Result<AppAuthLock, String> {
+    let parent = auth_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("无法创建 WorkBuddy 认证目录：{error}"))?;
+    let file_name = auth_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let lock_dir = parent.join(format!(".{file_name}.workbuddy.lock"));
+    let deadline = Instant::now() + APP_LOCK_WAIT;
+    loop {
+        match std::fs::create_dir(&lock_dir) {
+            Ok(()) => return Ok(AppAuthLock { dir: lock_dir }),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&lock_dir)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age > APP_LOCK_STALE);
+                if stale {
+                    let _ = std::fs::remove_dir(&lock_dir);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err("WorkBuddy 正在写入它的登录态，请稍后再试".to_string());
+                }
+                std::thread::sleep(APP_LOCK_POLL);
+            }
+            Err(error) => return Err(format!("无法锁定 WorkBuddy 认证文件：{error}")),
+        }
+    }
 }
 
 /// WorkBuddy 应用路径（按档位）。
@@ -94,39 +149,111 @@ pub fn credential_snapshot_at(path: &Path) -> Option<AuthCredentialSnapshot> {
     })
 }
 
-/// 把认证文件里客户端自己续期出来的那一代凭据记进账号库（切换写回前调用）。
+/// 把认证文件里客户端写入的那一代凭据对齐进账号库（切换 / 写入前调用）。
 ///
-/// WorkBuddy 客户端续期后会写回**自己加密的信封**：本应用解不开，但必须原样保留，
-/// 否则下一次把该账号写进认证文件时只能用账号库里的旧明文，客户端那条 refresh 链
-/// 已被服务端轮转吊销，用户看到的就是「刚切过去就掉登录」。
+/// 官方 App 也会续期并把最新凭据写进认证文件：
+/// - **明文一代**：可能是 App 刷新后的新 token，切走前必须收进账号库，否则下一次切回
+///   仍写出被轮转掉的旧 refresh token；
+/// - **字段级加密信封**（WorkBuddy 5.6+）：本应用解不开，但必须原样留档到 `client_auth`，
+///   写入目标账号时优先使用它，否则客户端那条 refresh 链已被服务端吊销，表现就是
+///   「刚切过去就掉登录」。
 ///
-/// 只处理加密信封：明文说明那一代就是账号库自己写的，没有采纳的必要。
-pub fn adopt_client_credentials(variant: WbVariant) -> Option<Value> {
-    let snapshot = credential_snapshot(variant)?;
-    if snapshot.logged_out || !matches!(snapshot.access_token, Value::Object(_)) {
+/// 只采纳不旧于账号库的一代（按 `refreshedAt` / `lastRefreshTime` 比较），避免把账号库
+/// 里更新的一代降级回旧值。
+fn apply_snapshot_to_account(account: &mut Value, snapshot: &AuthCredentialSnapshot) -> bool {
+    if snapshot.logged_out {
+        return false;
+    }
+    if get_str(account, "uid").as_deref() != Some(snapshot.uid.as_str()) {
+        return false;
+    }
+    let file_ts = snapshot.refreshed_at.unwrap_or(0);
+    let store_ts = norm_ts(account.get("refreshedAt")).unwrap_or(0);
+    if file_ts > 0 && store_ts > 0 && file_ts < store_ts {
+        return false;
+    }
+    let plain_access = snapshot
+        .access_token
+        .as_str()
+        .is_some_and(|value| !value.trim().is_empty());
+    let plain_refresh = snapshot
+        .refresh_token
+        .as_str()
+        .is_some_and(|value| !value.trim().is_empty());
+    let envelope_access = matches!(
+        &snapshot.access_token,
+        Value::Object(map) if map.contains_key("$wbEncrypted")
+    );
+    if !plain_access && !envelope_access {
+        return false;
+    }
+    let before = account.clone();
+    if plain_access && plain_refresh {
+        account["access_token"] = snapshot.access_token.clone();
+        account["refresh_token"] = snapshot.refresh_token.clone();
+        if let Some(expires_at) = snapshot.expires_at {
+            account["expiresAt"] = json!(expires_at);
+        }
+        if let Some(refresh_expires_at) = snapshot.refresh_expires_at.or(snapshot.expires_at) {
+            account["refreshExpiresAt"] = json!(refresh_expires_at);
+        }
+        account["refreshedAt"] = json!(snapshot.refreshed_at.unwrap_or_else(now_ms));
+        // 明文一代重新成为唯一真源，客户端信封留档与旧刷新错误一并清掉。
+        if let Some(map) = account.as_object_mut() {
+            map.remove("client_auth");
+            for key in [
+                "needs_relogin",
+                "needs_relogin_reason",
+                "refresh_failures",
+                "last_refresh_error",
+                "last_refresh_error_at",
+                "next_refresh_at",
+            ] {
+                map.remove(key);
+            }
+        }
+    } else {
+        let client = json!({
+            "accessToken": snapshot.access_token,
+            "refreshToken": snapshot.refresh_token,
+            "expiresAt": snapshot.expires_at,
+            "refreshExpiresAt": snapshot.refresh_expires_at,
+            "lastRefreshTime": snapshot.refreshed_at,
+        });
+        if account.get("client_auth") == Some(&client) {
+            return false;
+        }
+        account["client_auth"] = client;
+    }
+    *account != before
+}
+
+/// 从指定认证文件捕获当前登录账号的最新凭据并写回账号库，返回更新后的账号记录。
+fn capture_credentials_at(path: &Path, variant: WbVariant) -> Option<Value> {
+    let snapshot = credential_snapshot_at(path)?;
+    if snapshot.logged_out || snapshot.uid.trim().is_empty() {
         return None;
     }
     // 按「uid + 档位」定位：两个档位可能各有同 uid 的企业 / 个人记录，按 uid 单查会串档。
-    let mut account = crate::modules::account::load_accounts()
-        .into_iter()
-        .find(|acc| {
-            crate::modules::account::variant_of(acc) == variant
-                && crate::modules::account::get_str(acc, "uid").as_deref()
-                    == Some(snapshot.uid.as_str())
-        })?;
-    let client = json!({
-        "accessToken": snapshot.access_token,
-        "refreshToken": snapshot.refresh_token,
-        "expiresAt": snapshot.expires_at,
-        "refreshExpiresAt": snapshot.refresh_expires_at,
-        "lastRefreshTime": snapshot.refreshed_at,
-    });
-    if account.get("client_auth") == Some(&client) {
+    let accounts = load_accounts();
+    let mut account = accounts.into_iter().find(|acc| {
+        variant_of(acc) == variant && get_str(acc, "uid").as_deref() == Some(snapshot.uid.as_str())
+    })?;
+    if !apply_snapshot_to_account(&mut account, &snapshot) {
         return None;
     }
-    account["client_auth"] = client;
     let _ = upsert_account(&account);
     Some(account)
+}
+
+/// 从当前档位的官方认证文件捕获最新一代凭据（明文或加密信封）并同步进账号库。
+pub fn capture_current_app_credentials(variant: WbVariant) -> Option<Value> {
+    capture_credentials_at(&auth_file_path(variant), variant)
+}
+
+/// 兼容旧调用名：现在同时捕获明文一代与客户端加密信封。
+pub fn adopt_client_credentials(variant: WbVariant) -> Option<Value> {
+    capture_current_app_credentials(variant)
 }
 
 /// 切换前备份当前认证文件，返回备份路径。对照 server.py `backup_auth_file`。
@@ -284,26 +411,68 @@ pub fn build_auth_obj(acc: &Value) -> Value {
     Value::Object(obj)
 }
 
-/// 把账号写入官方认证文件（原子写 + 写后校验）。对照 server.py `write_account_to_auth_file`。
+/// 把账号写入官方认证文件（App 同款目录锁 + 原子写 + 写后校验）。对照 server.py `write_account_to_auth_file`。
 pub fn write_account_to_auth_file(acc: &Value, variant: WbVariant) -> Result<(), String> {
-    write_account_to_auth_file_at(acc, &auth_file_path(variant))
+    let path = auth_file_path(variant);
+    let _lock = acquire_app_auth_lock(&path)?;
+    write_account_to_auth_file_locked(acc, &path)
 }
 
+/// 切换专用：拿锁后先把当前 App 登录态（明文 / 加密信封）收进账号库，再写入目标账号。
+///
+/// 若当前认证文件里的账号就是目标账号本身，写入使用刚捕获到的最新一代，避免回退。
+pub fn write_account_to_auth_file_for_switch(
+    acc: &Value,
+    variant: WbVariant,
+) -> Result<Value, String> {
+    let path = auth_file_path(variant);
+    let _lock = acquire_app_auth_lock(&path)?;
+    let mut target = acc.clone();
+    if let Some(updated) = capture_credentials_at(&path, variant) {
+        let same_uid = get_str(&target, "uid").is_some()
+            && get_str(&target, "uid") == get_str(&updated, "uid");
+        if same_uid && variant_of(&updated) == variant {
+            target = updated;
+        }
+    }
+    write_account_to_auth_file_locked(&target, &path)?;
+    Ok(target)
+}
+
+#[cfg(test)]
 fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String> {
+    let _lock = acquire_app_auth_lock(path)?;
+    write_account_to_auth_file_locked(acc, path)
+}
+
+fn write_account_to_auth_file_locked(acc: &Value, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    let existing = read_auth_file_at(path).unwrap_or_else(|| json!({}));
-    eprintln!(
-        "[auth] write_account: existing is_object={} allAccounts_len={}",
-        existing.is_object(),
-        existing
-            .get("allAccounts")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0)
-    );
+    // 既有文件无法解析时必须拒绝覆盖：整文件加密态（WorkBuddy 的 WBENC1 封装）或损坏的
+    // JSON 都是用户当前唯一登录态，按空对象合并写回会直接毁掉它（对齐 Magpie 的拒绝策略）。
+    let existing = if path.exists() {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        if bytes.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) if value.is_object() => value,
+                _ => {
+                    return Err(if looks_whole_file_encrypted(&bytes) {
+                        "当前 WorkBuddy 认证文件为整文件加密态，无法安全合并写入；请先在 WorkBuddy 中重新登录或关闭凭据保护后再试"
+                            .to_string()
+                    } else {
+                        "当前 WorkBuddy 认证文件无法解析为有效 JSON，已拒绝覆盖以保护现有登录态"
+                            .to_string()
+                    });
+                }
+            }
+        }
+    } else {
+        json!({})
+    };
     let all_accounts = existing
         .get("allAccounts")
         .cloned()
@@ -330,7 +499,6 @@ fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String>
         primary != target_uid
     });
     all.push(account_obj.clone());
-    eprintln!("[auth] write_account: merged allAccounts len={}", all.len());
 
     let session = json!({
         "account": &account_obj,
@@ -339,8 +507,7 @@ fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String>
         "allAccounts": &all,
     });
     let content = serde_json::to_string_pretty(&session).map_err(|e| e.to_string())?;
-    if let Err(e) = atomic_write(path, &content) {
-        eprintln!("[auth] atomic_write FAILED: {e}");
+    if let Err(e) = atomic_write_with_default_mode(path, &content, Some(0o600)) {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             return Err(
                 "无权限写入认证文件：请打开 系统设置→隐私与安全性→App 管理，允许本 App 控制 WorkBuddy 的数据（或为其开启『完全磁盘访问』后重试）"
@@ -350,18 +517,29 @@ fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String>
         return Err(e.to_string());
     }
 
-    // 写后校验：按值比较（token 可能是明文字符串，也可能是 WorkBuddy 5.6 加密信封对象）
+    // 写后校验：按值比较 access/refresh token 与 uid（token 可能是明文串或 5.6 加密信封）。
     let written: Value =
         serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-    let written_token = written
-        .get("auth")
-        .and_then(|a| a.get("accessToken"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let expect_token = auth_obj.get("accessToken").cloned().unwrap_or(Value::Null);
-    if written_token != expect_token {
+    let auth_matches = |key: &str| {
+        written
+            .get("auth")
+            .and_then(|a| a.get(key))
+            .cloned()
+            .unwrap_or(Value::Null)
+            == auth_obj.get(key).cloned().unwrap_or(Value::Null)
+    };
+    if !auth_matches("accessToken") || !auth_matches("refreshToken") {
         return Err("认证文件写后校验失败，未写入目标账号".to_string());
+    }
+    if written
+        .get("account")
+        .and_then(|a| a.get("uid"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        != target_uid
+    {
+        return Err("认证文件写后校验失败，账号标识不一致".to_string());
     }
 
     // WorkBuddy 优先读取退出标记：即使认证文件已有凭据，标记仍存在时也视为未登录。
@@ -378,6 +556,16 @@ fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// 认证文件是否像整文件加密封装：`WBENC1` 前缀或含 NUL 的二进制内容。
+fn looks_whole_file_encrypted(bytes: &[u8]) -> bool {
+    if bytes.contains(&0) {
+        return true;
+    }
+    let head = &bytes[..bytes.len().min(16)];
+    let text = String::from_utf8_lossy(head);
+    text.trim_start().starts_with("WBENC")
 }
 
 /// 官方退出标记是在完整认证文件名后追加后缀，不能替换 `.info` 扩展名。
@@ -812,5 +1000,111 @@ mod tests {
             WbVariant::Ai,
             "导入账号自带档位，无需依赖域名兜底"
         );
+    }
+
+    /// 切换前捕获：App 续期后的明文一代要收进账号库并清掉旧的客户端信封 / 刷新错误标记；
+    /// 更旧的一代不得把账号库降级；客户端加密信封则原样留档到 `client_auth`。
+    #[test]
+    fn apply_snapshot_adopts_newer_plaintext_and_envelope_without_downgrade() {
+        let plain_newer = AuthCredentialSnapshot {
+            uid: "u-1".to_string(),
+            access_token: json!("at-new"),
+            refresh_token: json!("rt-new"),
+            expires_at: Some(2_000_000_000_000),
+            refresh_expires_at: Some(3_000_000_000_000),
+            refreshed_at: Some(2_000_000_000_000),
+            logged_out: false,
+        };
+        let mut account = json!({
+            "uid": "u-1",
+            "access_token": "at-old",
+            "refresh_token": "rt-old",
+            "refreshedAt": 1_000_000_000_000i64,
+            "needs_relogin": true,
+            "needs_relogin_reason": "old",
+            "client_auth": {"accessToken": {"$wbEncrypted": 1, "envelope": "old"}},
+        });
+        assert!(apply_snapshot_to_account(&mut account, &plain_newer));
+        assert_eq!(account["access_token"], "at-new");
+        assert_eq!(account["refresh_token"], "rt-new");
+        assert_eq!(account["expiresAt"], 2_000_000_000_000i64);
+        assert_eq!(account["refreshExpiresAt"], 3_000_000_000_000i64);
+        assert!(account.get("client_auth").is_none());
+        assert!(account.get("needs_relogin").is_none());
+
+        let stale = AuthCredentialSnapshot {
+            refreshed_at: Some(500_000_000_000),
+            access_token: json!("at-stale"),
+            refresh_token: json!("rt-stale"),
+            ..plain_newer.clone()
+        };
+        let mut kept = account.clone();
+        assert!(
+            !apply_snapshot_to_account(&mut kept, &stale),
+            "更旧的一代不能把账号库降级"
+        );
+        assert_eq!(kept["access_token"], "at-new");
+
+        let envelope = AuthCredentialSnapshot {
+            access_token: json!({"$wbEncrypted": 1, "envelope": "enc-at"}),
+            refresh_token: json!({"$wbEncrypted": 1, "envelope": "enc-rt"}),
+            ..plain_newer.clone()
+        };
+        let mut client_owned = json!({"uid": "u-1", "access_token": "plain-at"});
+        assert!(apply_snapshot_to_account(&mut client_owned, &envelope));
+        assert_eq!(
+            client_owned["client_auth"]["accessToken"]["envelope"],
+            "enc-at"
+        );
+        assert_eq!(client_owned["access_token"], "plain-at");
+        assert!(!apply_snapshot_to_account(&mut client_owned, &envelope));
+    }
+
+    /// 整文件加密 / 损坏的认证文件是用户唯一登录态：写入必须拒绝且逐字节保留原文件与退出标记。
+    #[test]
+    fn write_refuses_unreadable_auth_file_and_preserves_existing_state() {
+        for content in [
+            b"WBENC1\x00encrypted-session".as_slice(),
+            b"{not-json".as_slice(),
+            b"[]".as_slice(),
+        ] {
+            let dir = TempAuthDir::new();
+            let path = dir.auth_path(WbVariant::Cn);
+            let marker = dir.marker_path(WbVariant::Cn);
+            std::fs::write(&path, content).unwrap();
+            std::fs::write(&marker, "logged-out").unwrap();
+            let account = json!({"uid": "target", "access_token": "at"});
+
+            let error = write_account_to_auth_file_at(&account, &path).unwrap_err();
+
+            assert!(
+                error.contains("拒绝覆盖") || error.contains("整文件加密"),
+                "错误应说明拒绝覆盖：{error}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), content);
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "logged-out");
+            assert!(
+                !path
+                    .parent()
+                    .unwrap()
+                    .join(".workbuddy-desktop.info.workbuddy.lock")
+                    .exists(),
+                "失败路径也必须释放 App 同款锁目录"
+            );
+        }
+    }
+
+    /// 成功写入后 App 同款锁目录必须释放，避免卡住官方 App 下一次写登录态。
+    #[test]
+    fn auth_write_uses_and_releases_workbuddy_lock() {
+        let dir = TempAuthDir::new();
+        let path = dir.auth_path(WbVariant::Ai);
+        let account = json!({"uid": "target", "access_token": "at"});
+        write_account_to_auth_file_at(&account, &path).unwrap();
+        assert!(!path
+            .parent()
+            .unwrap()
+            .join(".workbuddy-desktop-ai.info.workbuddy.lock")
+            .exists());
     }
 }

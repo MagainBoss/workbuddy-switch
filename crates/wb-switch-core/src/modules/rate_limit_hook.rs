@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::modules::config::{self, atomic_write, home_dir};
+use crate::modules::config::{self, atomic_write};
 
 /// hook 脚本名（全平台统一 sh，见 `script_name`）。
 const SCRIPT_NAME_SH: &str = "hook.sh";
@@ -36,14 +36,16 @@ const BACKUP_DIR_NAME: &str = "hook-backups";
 /// 注册的事件（最小集）。
 const HOOK_EVENTS: [&str; 2] = ["Stop", "FinalStop"];
 
-/// 客户端数据根目录名 → 备份文件名标签（三处配置的稳定标识）。
+/// 客户端数据根目录名 → 备份文件名标签（三处配置的稳定标识；仅测试注入布局使用）。
+#[cfg(test)]
 const TARGETS: [(&str, &str); 3] = [
     (".codebuddy", "codebuddy"),
     (".workbuddy", "workbuddy"),
     (".workbuddy-ai", "workbuddy-ai"),
 ];
 
-/// 本应用的数据目录名（与 `config::store_dir()` 一致）。
+/// 本应用的数据目录名（与 `config::store_dir()` 一致；仅测试注入布局使用）。
+#[cfg(test)]
 const STORE_DIR_NAME: &str = ".wb-switch";
 
 // ---------------------------------------------------------------------------
@@ -198,29 +200,57 @@ struct HookLayout {
 }
 
 impl HookLayout {
-    /// 以 `base` 为「用户主目录」推导全部路径。
-    fn under(base: &Path) -> Self {
-        let store = base.join(STORE_DIR_NAME);
+    fn from_targets(store: PathBuf, targets: Vec<HookTarget>) -> Self {
         Self {
             script: store.join(script_name()),
             events: store.join(EVENTS_FILE_NAME),
             backups: store.join(BACKUP_DIR_NAME),
-            targets: TARGETS
-                .iter()
-                .map(|(dir, label)| {
-                    let data_root = base.join(dir);
-                    HookTarget {
-                        label,
-                        settings: data_root.join(SETTINGS_FILE_NAME),
-                        data_root,
-                    }
-                })
-                .collect(),
+            targets,
         }
     }
 
+    /// 以 `base` 为「用户主目录」推导全部路径（仅测试注入用）。
+    #[cfg(test)]
+    fn under(base: &Path) -> Self {
+        let store = base.join(STORE_DIR_NAME);
+        let targets = TARGETS
+            .iter()
+            .map(|(dir, label)| {
+                let data_root = base.join(dir);
+                HookTarget {
+                    label,
+                    settings: data_root.join(SETTINGS_FILE_NAME),
+                    data_root,
+                }
+            })
+            .collect();
+        Self::from_targets(store, targets)
+    }
+
+    /// 生产布局：三处客户端配置目录遵循 `WORKBUDDY_CONFIG_DIR` / `CODEBUDDY_CONFIG_DIR`
+    /// 与档位规则（国际版固定 `~/.workbuddy-ai`），其余状态仍在本工具数据目录。
     fn default_layout() -> Self {
-        Self::under(&home_dir())
+        let store = config::store_dir();
+        let roots = [
+            ("codebuddy", config::codebuddy_config_dir()),
+            (
+                "workbuddy",
+                crate::modules::variant::WbVariant::Cn.data_root(),
+            ),
+            (
+                "workbuddy-ai",
+                crate::modules::variant::WbVariant::Ai.data_root(),
+            ),
+        ];
+        let targets = roots
+            .into_iter()
+            .map(|(label, data_root)| HookTarget {
+                label,
+                settings: data_root.join(SETTINGS_FILE_NAME),
+                data_root,
+            })
+            .collect();
+        Self::from_targets(store, targets)
     }
 
     /// 配置里的 marker：注册命令中脚本路径的**原样形态**（含 [`quote_arg`] 的引号）。

@@ -66,6 +66,38 @@ pub fn home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// 客户端配置目录环境变量（与官方客户端 / Magpie 同口径）。
+pub const WORKBUDDY_CONFIG_DIR_ENV: &str = "WORKBUDDY_CONFIG_DIR";
+pub const CODEBUDDY_CONFIG_DIR_ENV: &str = "CODEBUDDY_CONFIG_DIR";
+
+/// 把配置目录环境变量的取值规范化为绝对路径：去首尾空白、展开 `~`，空值 / 相对路径
+/// 一律视为未设置（对齐 Magpie `appdir` 对路径变量的校验，避免相对目录随 cwd 漂移）。
+pub fn env_config_dir_from(value: Option<std::ffi::OsString>, home: &Path) -> Option<PathBuf> {
+    let raw = value?.to_string_lossy().trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let expanded = if raw == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        home.join(rest)
+    } else {
+        PathBuf::from(&raw)
+    };
+    expanded.is_absolute().then_some(expanded)
+}
+
+/// 读环境变量并解析为配置目录；未设置 / 非法返回 None。
+pub fn env_config_dir(var_name: &str) -> Option<PathBuf> {
+    env_config_dir_from(std::env::var_os(var_name), &home_dir())
+}
+
+/// CodeBuddy 配置目录：`$CODEBUDDY_CONFIG_DIR`（仅 `settings.json` / `sessions` / `logs`
+/// 这类 CLI 配置）→ 否则 `~/.codebuddy`。
+pub fn codebuddy_config_dir() -> PathBuf {
+    env_config_dir(CODEBUDDY_CONFIG_DIR_ENV).unwrap_or_else(|| home_dir().join(".codebuddy"))
+}
+
 pub fn store_dir() -> PathBuf {
     home_dir().join(".wb-switch")
 }
@@ -906,15 +938,68 @@ pub fn utc_iso() -> String {
 // 文件
 // ---------------------------------------------------------------------------
 
-/// 原子写文件（临时文件 + rename），对照 Python atomic_write。
+/// 原子写文件（同目录临时文件 + fsync + rename），对照 Python atomic_write。
+///
+/// 写前对临时文件 `sync_all`，rename 后（Unix）best-effort fsync 目录；已有文件在
+/// Unix 上保留原权限，新建文件沿用系统 umask 默认值。
 pub fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
+    atomic_write_with_default_mode(path, content, None)
+}
+
+/// 与 [`atomic_write`] 相同，但可为**新建文件**指定权限位（Unix；已有文件始终保留原权限）。
+///
+/// 走「先创建再 chmod」而不是 `OpenOptionsExt::mode`：umask 077 会把 0600 写窄，
+/// 而官方客户端新建认证文件用 0600、已有文件保留原 mode（对齐 Magpie `wbWriteLikeApp`）。
+pub fn atomic_write_with_default_mode(
+    path: &Path,
+    content: &str,
+    default_mode: Option<u32>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     let tmp = path.with_file_name(format!("{file_name}.tmp-{}", uuid::Uuid::new_v4().simple()));
-    if let Err(e) = std::fs::write(&tmp, content) {
+
+    #[cfg(unix)]
+    let target_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(path) {
+            Ok(meta) => Some(meta.permissions().mode() & 0o777),
+            Err(_) => default_mode,
+        }
+    };
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = match options.open(&tmp) {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("[atomic] create tmp FAILED: {e}");
+            return Err(e);
+        }
+    };
+    #[cfg(unix)]
+    if let Some(mode) = target_mode {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
+            eprintln!("[atomic] chmod tmp FAILED: {e}");
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = default_mode;
+
+    let write_result = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = write_result {
         eprintln!("[atomic] write tmp FAILED: {e}");
+        let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
@@ -922,6 +1007,12 @@ pub fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
         // rename 失败时清理临时文件，避免在目标目录残留 `<name>.tmp-*`。
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
     Ok(())
 }
@@ -963,6 +1054,69 @@ pub fn is_route_missing(response: &Value) -> bool {
         .and_then(parse_code)
         .or_else(|| response.get("data")?.get("code").and_then(parse_code))
         == Some(404)
+}
+
+/// 读取响应业务码：顶层 `code`，兼容 `data.code` 与字符串数字。
+pub fn response_code(response: &Value) -> Option<i64> {
+    fn parse_code(value: &Value) -> Option<i64> {
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+    }
+    response
+        .get("code")
+        .and_then(parse_code)
+        .or_else(|| response.get("data")?.get("code").and_then(parse_code))
+}
+
+/// 响应是否表示「登录态失效」（供签到 / 旅行 / 积分统一判定，触发一次刷新重试）。
+///
+/// 只认明确信号：HTTP/业务码 401/403，或消息里写明 unauthorized / token / 登录态无效。
+/// 不再使用「过期 / 登录 / token」这类弱子串——「签到活动已过期」「token 奖励已发放」等
+/// 业务文案不是鉴权失败，命中它们只会白刷一次 token 甚至把账号误标成需重新登录。
+pub fn is_unauthorized_response(response: &Value) -> bool {
+    let code = response_code(response).unwrap_or(-1);
+    // 网关 WAF 10085 是客户端指纹拦截，不是 token 过期；刷新无效。
+    if code == 10085 {
+        return false;
+    }
+    if matches!(code, 401 | 403) {
+        return true;
+    }
+    let message = response
+        .get("message")
+        .or_else(|| response.get("msg"))
+        .or_else(|| response.get("data").and_then(|value| value.get("message")))
+        .or_else(|| response.get("data").and_then(|value| value.get("msg")))
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let trimmed = message.trim();
+    trimmed == "401"
+        || message.contains("http 401")
+        || [
+            "unauthorized",
+            "invalid token",
+            "invalid_token",
+            "token expired",
+            "token invalid",
+            "token revoked",
+            "token 失效",
+            "token 过期",
+            "token 无效",
+            "登录失效",
+            "登录已过期",
+            "登录已失效",
+            "登录过期",
+            "未登录",
+            "认证失败",
+            "鉴权失败",
+            "身份验证失败",
+            "session expired",
+            "session invalid",
+        ]
+        .iter()
+        .any(|needle| message.contains(needle))
 }
 
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -2023,5 +2177,39 @@ mod tests {
         assert!(!path.exists());
         assert!(auto_rotate_notify_file().ends_with(ROTATE_NOTIFY_FILE_NAME));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn env_config_dir_trims_expands_home_and_ignores_blank_or_relative() {
+        let home = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\tester")
+        } else {
+            PathBuf::from("/home/tester")
+        };
+        let abs = if cfg!(windows) {
+            r"C:\custom\wb"
+        } else {
+            "/custom/wb"
+        };
+        assert_eq!(
+            env_config_dir_from(Some(std::ffi::OsString::from(format!("  {abs}  "))), &home),
+            Some(PathBuf::from(abs))
+        );
+        assert_eq!(
+            env_config_dir_from(Some(std::ffi::OsString::from("~/custom-wb")), &home),
+            Some(home.join("custom-wb"))
+        );
+        assert_eq!(
+            env_config_dir_from(Some(std::ffi::OsString::from("~")), &home),
+            Some(home.clone())
+        );
+        for invalid in ["", "   ", ".", "./relative", "relative/dir"] {
+            assert_eq!(
+                env_config_dir_from(Some(std::ffi::OsString::from(invalid)), &home),
+                None,
+                "空白 / 相对路径必须视为未设置: {invalid:?}"
+            );
+        }
+        assert_eq!(env_config_dir_from(None, &home), None);
     }
 }

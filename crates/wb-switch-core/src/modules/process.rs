@@ -121,6 +121,65 @@ fn windows_exe_names(variant: WbVariant) -> Vec<String> {
         .collect()
 }
 
+/// Linux 进程是否属于指定档位的 WorkBuddy。
+///
+/// 只比较 argv[0] / `/proc/<pid>/exe` 的 basename 精确匹配 `workbuddy`（国内版）与
+/// `workbuddy-ai`（国际版）：`pgrep -f workbuddy` / `pkill -f workbuddy` 会把
+/// `workbuddy-switch` 自身与另一档位一起命中，既可能误杀本工具，也会让两档位互相干扰。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn linux_process_matches_workbuddy(argv0: &str, exe: &str, variant: WbVariant) -> bool {
+    let target = match variant {
+        WbVariant::Cn => "workbuddy",
+        WbVariant::Ai => "workbuddy-ai",
+    };
+    let basename = |path: &str| {
+        path.rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path)
+            .trim()
+            .to_string()
+    };
+    basename(argv0).eq_ignore_ascii_case(target) || basename(exe).eq_ignore_ascii_case(target)
+}
+
+/// 枚举 Linux 上属于指定档位的 WorkBuddy 进程（读取 `/proc/<pid>/{cmdline,exe}`）。
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn linux_workbuddy_pids(variant: WbVariant) -> Vec<u32> {
+    let self_pid = std::process::id();
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let cmdline = std::fs::read(proc_dir.join("cmdline")).unwrap_or_default();
+        let Some(argv0) = cmdline
+            .split(|byte| *byte == 0)
+            .next()
+            .map(|bytes| String::from_utf8_lossy(bytes).to_string())
+        else {
+            continue;
+        };
+        if argv0.trim().is_empty() {
+            continue;
+        }
+        let exe = std::fs::read_link(proc_dir.join("exe"))
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if linux_process_matches_workbuddy(&argv0, &exe, variant) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
 pub(crate) fn is_crashpad_helper_name(name: &str) -> bool {
     image_name_from_path_str(name)
         .to_ascii_lowercase()
@@ -1130,11 +1189,7 @@ pub fn is_workbuddy_running(variant: WbVariant) -> bool {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let pattern = variant.linux_process_pattern();
-        match cmd_builder("pgrep").args(["-f", pattern]).output() {
-            Ok(out) => out.status.success() && !out.stdout.is_empty(),
-            Err(_) => false,
-        }
+        !linux_workbuddy_pids(variant).is_empty()
     }
 }
 
@@ -1162,19 +1217,25 @@ pub fn close_workbuddy(variant: WbVariant, timeout_secs: i64) -> Result<(), Stri
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        if !is_workbuddy_running(variant) {
+        let pids = linux_workbuddy_pids(variant);
+        if pids.is_empty() {
             return Ok(());
         }
-        let pattern = variant.linux_process_pattern();
-        let _ = run_cmd_timeout("pkill", &["-15", "-f", pattern], 10);
+        for pid in &pids {
+            let pid_s = pid.to_string();
+            let _ = run_cmd_timeout("kill", &["-15", &pid_s], 5);
+        }
         if wait_process_gone(variant, (timeout_secs.min(5)) as f64) {
             return Ok(());
         }
-        let _ = run_cmd_timeout("pkill", &["-9", "-f", pattern], 10);
+        for pid in linux_workbuddy_pids(variant) {
+            let pid_s = pid.to_string();
+            let _ = run_cmd_timeout("kill", &["-9", &pid_s], 5);
+        }
         if wait_process_gone(variant, timeout_secs as f64) {
             return Ok(());
         }
-        Err("WorkBuddy 进程无法关闭，请手动结束 workbuddy 进程".to_string())
+        Err("WorkBuddy 进程无法关闭，请手动结束对应 WorkBuddy 进程".to_string())
     }
 }
 
@@ -1254,10 +1315,11 @@ pub fn launch_workbuddy(variant: WbVariant, progress: Option<&dyn Fn(&str)>) -> 
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            let _ = cmd_builder(&app)
+            cmd_builder(&app)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn()
+                .map_err(|e| format!("启动 WorkBuddy 失败: {e}（路径: {}）", app.display()))?;
             Ok(())
         }
     }
@@ -1266,6 +1328,62 @@ pub fn launch_workbuddy(variant: WbVariant, progress: Option<&dyn Fn(&str)>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Linux 进程匹配必须精确到可执行名：不能把本工具或另一档位当作目标。
+    #[test]
+    fn linux_workbuddy_process_matching_is_exact_per_variant() {
+        assert!(linux_process_matches_workbuddy(
+            "/usr/bin/workbuddy",
+            "",
+            WbVariant::Cn
+        ));
+        assert!(linux_process_matches_workbuddy(
+            "/opt/WorkBuddy/workbuddy",
+            "/opt/WorkBuddy/workbuddy",
+            WbVariant::Cn
+        ));
+        assert!(linux_process_matches_workbuddy(
+            "workbuddy",
+            "",
+            WbVariant::Cn
+        ));
+        assert!(!linux_process_matches_workbuddy(
+            "/usr/bin/workbuddy-ai",
+            "",
+            WbVariant::Cn
+        ));
+        assert!(!linux_process_matches_workbuddy(
+            "/usr/bin/workbuddy-switch",
+            "",
+            WbVariant::Cn
+        ));
+        assert!(!linux_process_matches_workbuddy(
+            "/bin/sh",
+            "/bin/sh",
+            WbVariant::Cn
+        ));
+
+        assert!(linux_process_matches_workbuddy(
+            "/usr/bin/workbuddy-ai",
+            "",
+            WbVariant::Ai
+        ));
+        assert!(linux_process_matches_workbuddy(
+            "workbuddy-ai",
+            "",
+            WbVariant::Ai
+        ));
+        assert!(!linux_process_matches_workbuddy(
+            "/usr/bin/workbuddy",
+            "",
+            WbVariant::Ai
+        ));
+        assert!(!linux_process_matches_workbuddy(
+            "/usr/bin/wb-switch",
+            "",
+            WbVariant::Ai
+        ));
+    }
 
     #[test]
     fn self_image_names_are_detected() {

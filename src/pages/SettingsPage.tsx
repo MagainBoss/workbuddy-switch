@@ -272,6 +272,8 @@ function logLabel(result: string): { text: string; tone: "success" | "warning" |
       return { text: "签到成功", tone: "success" };
     case "already":
       return { text: "已签到", tone: "warning" };
+    case "inactive":
+      return { text: "未开放", tone: "warning" };
     default:
       return { text: "失败", tone: "error" };
   }
@@ -551,6 +553,7 @@ function AutoCheckinCard() {
       }
       const ok = res.accounts.filter((a) => a.result === "success").length;
       const already = res.accounts.filter((a) => a.result === "already").length;
+      const inactive = res.accounts.filter((a) => a.inactive === true || a.result === "inactive").length;
       const err = res.accounts.filter((a) => a.result === "error").length;
       const skipped = res.accounts.filter(
         (a) => a.result === "skipped" && a.reason === "auto_checkin_disabled",
@@ -559,7 +562,7 @@ function AutoCheckinCard() {
         .filter((a) => a.result === "error")
         .map((a) => `${a.email}（${a.error}）`)
         .join("；");
-      const text = `签到完成：成功 ${ok}，已签 ${already}，失败 ${err}，已忽略 ${skipped} 个关闭自动签到的账号${detail ? `。${detail}` : ""}`;
+      const text = `签到完成：成功 ${ok}，已签 ${already}，未开放 ${inactive}，失败 ${err}，已忽略 ${skipped} 个关闭自动签到的账号${detail ? `。${detail}` : ""}`;
       const allFailed = res.accounts.length > 0 && err === res.accounts.length;
       const allSkippedOrUnavailable =
         res.accounts.length === 0 || (ok === 0 && already === 0 && err === 0);
@@ -605,7 +608,7 @@ function AutoCheckinCard() {
     });
   }
 
-  /** 逐账号开关只列出支持签到的档位（国际版签到接口未开放）。 */
+  /** 逐账号开关列出支持签到的账号（两档位均支持签到）。 */
   const checkinAccounts = accounts.filter((account) => variantSupportsCheckin(accountVariant(account)));
   const excludedIds = new Set(cfg?.excluded_account_ids ?? []);
   const windowIssue = cfg ? checkinWindowIssue(cfg.checkin_start, cfg.checkin_end) : null;

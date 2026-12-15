@@ -8,7 +8,8 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 use crate::modules::config::{
-    home_dir, CHECKIN_API_PREFIX, WORKBUDDY_API_ENDPOINT, WORKBUDDY_API_PREFIX, WORKBUDDY_PLATFORM,
+    env_config_dir, home_dir, CHECKIN_API_PREFIX, WORKBUDDY_API_ENDPOINT, WORKBUDDY_API_PREFIX,
+    WORKBUDDY_CONFIG_DIR_ENV, WORKBUDDY_PLATFORM,
 };
 
 /// 国际版 API 基址。
@@ -209,6 +210,19 @@ impl WbVariant {
         }
     }
 
+    /// 签到接口路径候选（suffix 形如 `/daily-checkin`）。
+    ///
+    /// 两档位的签到都直接走 `/v2/billing/meter/...`（对齐官方 App 与 Magpie 插件；
+    /// 国际版自 5.12.5 / 2026-12-15 起开放，同样使用 `/v2` 前缀）。国际版保留
+    /// `/billing/meter/...` 作为 404 兼容回落。
+    pub fn checkin_paths(self, suffix: &str) -> Vec<String> {
+        let primary = format!("{CHECKIN_API_PREFIX}{suffix}");
+        match self {
+            Self::Cn => vec![primary],
+            Self::Ai => vec![primary, format!("{AI_BILLING_PREFIX}{suffix}")],
+        }
+    }
+
     // -----------------------------------------------------------------------
     // 本地
     // -----------------------------------------------------------------------
@@ -241,11 +255,15 @@ impl WbVariant {
     }
 
     /// 客户端数据根。
+    ///
+    /// 国内版支持 `WORKBUDDY_CONFIG_DIR` 重定向（与 Magpie / 官方客户端一致）；国际版
+    /// 固定 `~/.workbuddy-ai`，**故意不读**该变量——否则会写进国内版的数据目录。
     pub fn data_root(self) -> PathBuf {
-        home_dir().join(match self {
-            Self::Cn => CN_DATA_ROOT,
-            Self::Ai => AI_DATA_ROOT,
-        })
+        match self {
+            Self::Cn => env_config_dir(WORKBUDDY_CONFIG_DIR_ENV)
+                .unwrap_or_else(|| home_dir().join(CN_DATA_ROOT)),
+            Self::Ai => home_dir().join(AI_DATA_ROOT),
+        }
     }
 
     /// exe 路径缓存的分键（与档位名同形，独立方法便于将来单独演进盘上格式）。
@@ -313,12 +331,10 @@ impl WbVariant {
 
     /// 该档位是否支持签到，**同时门控请求与待签到集合**。
     ///
-    /// 国际版没有签到接口：签到链路（自动周期、一键签到、单账号）在发起任何请求前
-    /// 一律跳过国际版账号（见 `checkin::checkin_account`）。它们因此永不产生签到
-    /// 日志，也不计入「今天是否全部已签到」的待签到集合，否则托盘会一直显示
-    /// 「可签到」（见 `checkin::accounts_checked_in_today`）。
+    /// 两档位均支持：国际版 WorkBuddy AI 自 5.12.5（2026-12-15）起开放每日签到，
+    /// 接口与国内版同构（`/v2/billing/meter/*`，见 `checkin_paths`）。
     pub fn supports_checkin(self) -> bool {
-        matches!(self, Self::Cn)
+        matches!(self, Self::Cn | Self::Ai)
     }
 
     /// 是否支持切换时复制会话（能力探测，见 `session::session_copy_supported_at`）。
@@ -511,9 +527,31 @@ mod tests {
     fn capability_declarations() {
         assert!(WbVariant::Cn.supports_travel());
         assert!(!WbVariant::Ai.supports_travel());
-        // 国际版无签到接口：既不参与签到请求，也不参与「今天是否全部已签到」判定。
+        // 两档位均支持签到（国际版自 5.12.5 / 2026-12-15 起开放）。
         assert!(WbVariant::Cn.supports_checkin());
-        assert!(!WbVariant::Ai.supports_checkin());
+        assert!(WbVariant::Ai.supports_checkin());
+    }
+
+    #[test]
+    fn checkin_paths_prefer_v2_for_both_variants() {
+        assert_eq!(
+            WbVariant::Cn.checkin_paths("/daily-checkin"),
+            vec!["/v2/billing/meter/daily-checkin"]
+        );
+        assert_eq!(
+            WbVariant::Ai.checkin_paths("/daily-checkin"),
+            vec![
+                "/v2/billing/meter/daily-checkin",
+                "/billing/meter/daily-checkin"
+            ]
+        );
+        assert_eq!(
+            WbVariant::Ai.checkin_paths("/checkin-activity-status"),
+            vec![
+                "/v2/billing/meter/checkin-activity-status",
+                "/billing/meter/checkin-activity-status"
+            ]
+        );
     }
 
     #[test]

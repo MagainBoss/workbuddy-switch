@@ -44,7 +44,7 @@ use chrono::{FixedOffset, Local, NaiveDate, NaiveDateTime, TimeZone};
 use serde_json::{json, Value};
 
 use crate::modules::account;
-use crate::modules::config::{home_dir, now_ms, store_dir};
+use crate::modules::config::{codebuddy_config_dir, home_dir, now_ms, store_dir};
 use crate::modules::rate_limit_hook::{hook_marker, needs_log_scan, SETTINGS_FILE_NAME};
 use crate::modules::session::{open_db, table_exists, workbuddy_db_path};
 use crate::modules::variant::WbVariant;
@@ -67,7 +67,8 @@ const WINDOW_DAYS: usize = 2;
 /// 一天的毫秒数（mtime 收窗用）。
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// CodeBuddy CLI 数据根目录名（三平台同构）。
+/// CodeBuddy CLI 数据根目录名（三平台同构；仅测试断言默认目录布局用）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const CLI_DATA_DIR: &str = ".codebuddy";
 
 /// CodeBuddy CLI 轮换状态目录名（`rotate.rs` / `codebuddy_cli.rs` 的写入方）。
@@ -1394,9 +1395,9 @@ fn build_payload(resolved: Vec<Resolved>, scanned_at: i64) -> Value {
     })
 }
 
-/// CodeBuddy CLI 日志根（`~/.codebuddy/logs`；三平台同构，`home_dir()` 已跨平台）。
+/// CodeBuddy CLI 日志根（`$CODEBUDDY_CONFIG_DIR/logs` 或 `~/.codebuddy/logs`）。
 fn cli_logs_root() -> PathBuf {
-    home_dir().join(CLI_DATA_DIR).join(LOG_DIR_NAME)
+    codebuddy_config_dir().join(LOG_DIR_NAME)
 }
 
 /// CodeBuddy CLI 轮换状态文件（`~/.codebuddy-rotate/state.json`）。
@@ -1518,7 +1519,7 @@ impl ScanRoots {
                 root.join(SETTINGS_FILE_NAME),
             ));
         }
-        let cli_root = home_dir().join(CLI_DATA_DIR);
+        let cli_root = codebuddy_config_dir();
         hook_sources.push((
             ScanSource::Cli,
             cli_root.clone(),

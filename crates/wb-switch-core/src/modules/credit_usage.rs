@@ -438,6 +438,8 @@ fn build_statistics(
         match event.result.as_str() {
             "success" => today_success += 1,
             "already" => today_already += 1,
+            // inactive（活动未开放 / 无资格）是当天终态结论，不计入失败。
+            "inactive" => {}
             _ => today_failed += 1,
         }
         if let Some(identity) = checkin_identity(event) {

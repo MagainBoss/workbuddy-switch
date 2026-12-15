@@ -87,19 +87,7 @@ fn build_travel_headers(account: &Value) -> HashMap<String, String> {
 }
 
 fn is_unauthorized(resp: &Value) -> bool {
-    let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-    if code == 401 || code == 403 {
-        return true;
-    }
-    let msg = resp
-        .get("message")
-        .or_else(|| resp.get("msg"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_lowercase();
-    ["unauthorized", "401", "登录", "失效", "过期", "token"]
-        .iter()
-        .any(|k| msg.contains(k))
+    crate::modules::config::is_unauthorized_response(resp)
 }
 
 /// 发旅行接口请求；遇到未授权且存在 refresh token 时刷新一次并重试。

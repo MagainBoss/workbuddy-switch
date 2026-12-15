@@ -459,7 +459,7 @@ export interface CheckinLog {
 export interface CheckinResult {
   result: string;
   error?: string;
-  /** 国际版签到活动未开放时的业务判定；不写成功日志、不计入失败重试。 */
+  /** 签到活动未开放 / 无资格时的业务判定；按当天终态写入 inactive 日志，不计入失败重试。 */
   inactive?: boolean;
 }
 

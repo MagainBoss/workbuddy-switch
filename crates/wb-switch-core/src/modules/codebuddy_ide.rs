@@ -384,7 +384,7 @@ fn windows_ide_fallback_exe_candidates(
         }
     };
     let folders = ["CodeBuddy"];
-    let exe_names = ["CodeBuddy.exe", "CodeBuddy.exe"];
+    let exe_names = ["CodeBuddy.exe"];
     let mut push_install = |base: PathBuf| {
         for folder in folders {
             for exe in exe_names {
@@ -453,7 +453,7 @@ fn is_existing_ide_exe(path: &Path) -> bool {
 #[cfg(target_os = "windows")]
 fn windows_ide_cim_process_script() -> &'static str {
     "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
-         Where-Object { $_.Name -eq 'CodeBuddy.exe' -or $_.Name -eq 'CodeBuddy.exe' } | \
+         Where-Object { $_.Name -eq 'CodeBuddy.exe' } | \
          ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.ExecutablePath }"
 }
 
@@ -504,7 +504,7 @@ fn windows_ide_registry_exe_candidates() -> Vec<PathBuf> {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $out = @()
-$names = @('CodeBuddy.exe', 'CodeBuddy.exe')
+$names = @('CodeBuddy.exe')
 $appHives = @(
   'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
   'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
@@ -538,7 +538,6 @@ foreach ($hive in $unHives) {
     if ($icon) { $out += [string]$icon }
     $loc = $_.GetValue('InstallLocation')
     if ($loc) {
-      $out += [string](Join-Path $loc 'CodeBuddy.exe')
       $out += [string](Join-Path $loc 'CodeBuddy.exe')
     }
   }

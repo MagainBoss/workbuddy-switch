@@ -341,25 +341,7 @@ fn is_success(response: &Value) -> bool {
 }
 
 fn is_unauthorized(response: &Value) -> bool {
-    let code = response_code(response).unwrap_or(-1);
-    // 网关 WAF 10085 是客户端指纹拦截，不是 token 过期；刷新无效。
-    if code == 10085 {
-        return false;
-    }
-    if code == 401 || code == 403 {
-        return true;
-    }
-    let message = response
-        .get("message")
-        .or_else(|| response.get("msg"))
-        .or_else(|| response.get("data").and_then(|value| value.get("message")))
-        .or_else(|| response.get("data").and_then(|value| value.get("msg")))
-        .and_then(|value| value.as_str())
-        .unwrap_or("")
-        .to_lowercase();
-    ["unauthorized", "401", "登录", "失效", "过期", "token"]
-        .iter()
-        .any(|keyword| message.contains(keyword))
+    crate::modules::config::is_unauthorized_response(response)
 }
 
 fn is_transport_error(response: &Value) -> bool {
