@@ -30,6 +30,7 @@ const HELPER_FILE: &str = "helper.cjs";
 const LOGIC_FILE: &str = "helper.cjs";
 const LEGACY_HELPER_FILE: &str = "helper.sh";
 const LEGACY_WINDOWS_HELPER_FILE: &str = "helper.cmd";
+#[cfg(test)]
 const SETTINGS_DIR: &str = ".codebuddy";
 const SETTINGS_FILE: &str = "settings.json";
 /// CLI 运行中会话注册表目录名（`~/.codebuddy/sessions/<pid>.json`）。
@@ -77,15 +78,15 @@ fn state_path() -> PathBuf {
 }
 
 fn settings_path() -> PathBuf {
-    home_dir().join(SETTINGS_DIR).join(SETTINGS_FILE)
+    crate::modules::config::codebuddy_config_dir().join(SETTINGS_FILE)
 }
 
-/// CLI 会话注册表目录（`~/.codebuddy/sessions`）。
+/// CLI 会话注册表目录（`$CODEBUDDY_CONFIG_DIR` 或 `~/.codebuddy` 下的 `sessions`）。
 ///
 /// **唯一**拼接点：轮换的存活门控与限额归因都从这里取路径，不要再各写一份
 /// `home_dir().join(".codebuddy").join("sessions")`。
 pub(crate) fn sessions_dir() -> PathBuf {
-    home_dir().join(SETTINGS_DIR).join(SESSIONS_DIR_NAME)
+    crate::modules::config::codebuddy_config_dir().join(SESSIONS_DIR_NAME)
 }
 
 /// 注册表文件名形态（对齐客户端 `PID_FILE_PATTERN`）：`<pid>.json` 或 `manual-*.json`。

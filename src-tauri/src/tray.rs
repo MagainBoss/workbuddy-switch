@@ -485,7 +485,7 @@ pub fn notify_rotate_deferred<R: Runtime>(app: &AppHandle<R>, notify: &Value) {
 
 /// 是否应弹签到完成通知。
 ///
-/// `inactive`（该档位未开放签到活动，如国际版）不是失败：它既不算成功也不重试，
+/// `inactive`（当天签到活动未开放 / 无资格）不是失败：它既不算成功也不重试，
 /// 因此不阻断通知；`error` 仍然算失败。
 fn checkin_succeeded(value: &Value) -> bool {
     let Some(accounts) = value.get("accounts").and_then(Value::as_array) else {
@@ -619,8 +619,8 @@ fn update_menu_spec(snapshot: &UpdateSnapshot) -> (UpdateMenuAction, String, boo
 fn build_tray_menu<R: Runtime, M: Manager<R>>(app: &M) -> tauri::Result<Menu<R>> {
     let open_item = MenuItem::with_id(app, "open-main-window", "打开主界面", true, None::<&str>)?;
     let github_item = MenuItem::with_id(app, "open-github", "打开 GitHub", true, None::<&str>)?;
-    // 档位区分在 core 判定：无签到活动的档位（国际版）不参与「待签到」集合，
-    // 否则这些账号永远不会产生签到日志，托盘会一直显示「可签到」。
+    // 档位区分在 core 判定：两档位均支持签到；当天得到 inactive 终态结论的账号
+    // 已写入日志，不参与「待签到」集合，托盘不会整天显示「可签到」。
     let checked_in = checkin::all_accounts_checked_in_today();
     let (checkin_label, checkin_enabled) = if CHECKIN_BUSY.load(Ordering::Acquire) {
         ("一键签到", false)
@@ -892,7 +892,7 @@ fn format_checkin_tooltip(value: &Value) -> String {
         }
     }
     let mut text = format!("签到完成：成功 {ok}，已签 {already}，失败 {err}");
-    // 国际版无签到活动：单列「未开放」，避免被误读成失败或漏报。
+    // 活动未开放 / 无资格：单列「未开放」，避免被误读成失败或漏报。
     if inactive > 0 {
         text.push_str(&format!("，未开放 {inactive}"));
     }
@@ -1149,7 +1149,7 @@ mod tests {
         );
     }
 
-    /// 国际版账号签到结果为 inactive：单列「未开放」，不计入失败。
+    /// 签到结果为 inactive：单列「未开放」，不计入失败。
     #[test]
     fn tooltip_separates_inactive_variant_results() {
         let payload = json!({

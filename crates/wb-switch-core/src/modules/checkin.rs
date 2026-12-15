@@ -1,12 +1,11 @@
 //! 签到：状态查询 / 执行签到 / 自动签到调度。
 //!
-//! 对照 server.py `get_checkin_status` / `perform_checkin` /
-//! `checkin_account` / `run_checkin_cycle` / `_checkin_request` /
-//! `_is_unauthorized`。
-//!
-//! 档位策略：签到仅国内版可用（`WbVariant::supports_checkin`）。国际版没有签到
-//! 接口，自动周期、一键签到与单账号签到都在发请求前统一跳过，绝不发起任何请求；
-//! 下游的 inactive / statusUnsupported 判定保留为防御，不依赖它们拦截国际版。
+//! 对照官方 `/v2/billing/meter/checkin-activity-status` 与 `daily-checkin`，
+//! 以及 Magpie 社区 WorkBuddy 插件的签到实现（两档位同构）：
+//! - 国内版 / 国际版（WorkBuddy AI 自 5.12.5 / 2026-12-15 起）都支持签到；
+//! - 业务码 `1001` 今日已签、`1002` 无资格、`1003` 活动未开放分别归类；
+//! - 裸 401 先用 `/billing/meter/get-user-resource-summary` 探活，能读通则表示
+//!   「需要官方 App 签到」而不是登录态失效，避免白刷 token。
 //!
 //! 时间段（`checkin_start` / `checkin_end`，本地时区）：窗口生效时，每个账号每天在
 //! 窗口内按 (本地日期, 账号 id) 确定性抽一个目标分钟；只有到点未办的账号才发请求，
@@ -32,8 +31,8 @@ use crate::modules::account::{
     account_display_name, build_auth_headers, envelope_token_error, load_accounts, variant_of,
 };
 use crate::modules::config::{
-    add_checkin_log, http_request, is_route_missing, load_checkin_config, load_checkin_logs,
-    now_ms, parse_clock, RunFlagGuard, CHECKIN_API_PREFIX,
+    add_checkin_log, http_request, is_route_missing, is_unauthorized_response, load_checkin_config,
+    load_checkin_logs, now_ms, parse_clock, response_code, RunFlagGuard,
 };
 use crate::modules::refresh::{ensure_fresh_token, refresh_account_token};
 use crate::modules::variant::WbVariant;
@@ -70,6 +69,7 @@ pub enum CheckinCycleMode {
 enum StatusDecision {
     Already,
     Submit,
+    Inactive(String),
     Error(String),
 }
 
@@ -106,36 +106,55 @@ impl Drop for AccountRunGuard {
 
 /// 判断是否因 token 失效被拒（用于触发刷新重试）。
 fn is_unauthorized(resp: &Value) -> bool {
-    let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-    if code == 401 || code == 403 {
-        return true;
-    }
-    let msg = resp
-        .get("message")
+    is_unauthorized_response(resp)
+}
+
+fn response_message(resp: &Value) -> String {
+    resp.get("message")
         .or_else(|| resp.get("msg"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .to_lowercase();
-    ["unauthorized", "401", "登录", "失效", "过期", "token"]
-        .iter()
-        .any(|k| msg.contains(k))
+        .to_string()
 }
 
-/// 该响应是否应在刷新/重试判定**之前**原样返回（国际版「未开启 / 未开放 / 已过期」类业务码）。
-///
-/// 这类提示是业务结果，不是鉴权失败；而 `is_unauthorized` 的弱关键字含「过期」，
-/// 若不先短路就会白刷一次 token 并重发一次（刷新失败还会写 `needs_relogin`）。
-/// 国内版不做任何短路，语义逐字不变。
-fn skips_refresh_before_retry(variant: WbVariant, resp: &Value) -> bool {
-    if variant != WbVariant::Ai {
-        return false;
+fn is_own_app_response(resp: &Value) -> bool {
+    resp.get("ownApp").and_then(Value::as_bool) == Some(true)
+}
+
+/// 签到 / billing 接口请求头：在通用鉴权头基础上补官方 App 的 meter 头。
+fn checkin_headers(account: &Value) -> HashMap<String, String> {
+    let mut headers = build_auth_headers(account);
+    headers.insert("X-Product".to_string(), "SaaS".to_string());
+    headers.insert("X-IDE-Type".to_string(), "WorkBuddy".to_string());
+    headers
+}
+
+/// 该响应是否应在刷新/重试判定**之前**原样返回（业务结果，不是鉴权失败）。
+fn skips_refresh_before_retry(_variant: WbVariant, resp: &Value) -> bool {
+    let code = response_code(resp).unwrap_or(-1);
+    if matches!(code, 1001..=1003) || is_own_app_response(resp) {
+        return true;
     }
-    let msg = resp
-        .get("message")
-        .or_else(|| resp.get("msg"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    is_inactive_message(msg)
+    let msg = response_message(resp);
+    is_inactive_message(&msg) || msg.contains("已签到") || msg.to_lowercase().contains("repeat")
+}
+
+/// 裸 401 探活：用同头请求积分摘要接口（无 `/v2` 前缀），能读通说明登录态没问题，
+/// 只是签到接口要求在官方 App 内完成；读不通才按登录态失效刷新重试。
+async fn resource_summary_readable(account: &Value, variant: WbVariant) -> bool {
+    let headers = checkin_headers(account);
+    let paths = variant.billing_paths("/billing/meter/get-user-resource-summary");
+    for path in paths {
+        let url = format!("{}{path}", variant.api_endpoint());
+        let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
+        if matches!(response_code(&resp), Some(0) | Some(200)) {
+            return true;
+        }
+        if !is_route_missing(&resp) {
+            return false;
+        }
+    }
+    false
 }
 
 /// 发单次签到请求；遇到未授权且存在 refresh token 时刷新一次并重试。
@@ -145,9 +164,15 @@ async fn checkin_request_once(path: &str, account: &Value, variant: WbVariant) -
         return json!({"code": -2, "message": err});
     }
     let url = format!("{}{path}", variant.api_endpoint());
-    let headers = build_auth_headers(account);
+    let headers = checkin_headers(account);
     let mut resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
-    // 国际版「未开放 / 已过期」类业务码：直接返回，绝不刷新、绝不重试。
+    if response_code(&resp) == Some(401) && resource_summary_readable(account, variant).await {
+        return json!({
+            "code": 1002,
+            "ownApp": true,
+            "message": "该账号的签到需要在 WorkBuddy 官方 App 内完成",
+        });
+    }
     if skips_refresh_before_retry(variant, &resp) {
         return resp;
     }
@@ -159,7 +184,7 @@ async fn checkin_request_once(path: &str, account: &Value, variant: WbVariant) -
             .is_empty()
     {
         let refreshed = refresh_account_token(account.clone()).await;
-        let headers = build_auth_headers(&refreshed);
+        let headers = checkin_headers(&refreshed);
         resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
     }
     resp
@@ -171,7 +196,7 @@ async fn checkin_request_once(path: &str, account: &Value, variant: WbVariant) -
 /// 它们不是路径问题，回落只会掩盖真因并多打一次无意义的请求。
 async fn checkin_request(suffix: &str, account: &Value) -> Value {
     let variant = variant_of(account);
-    let paths = variant.billing_paths(&format!("{CHECKIN_API_PREFIX}{suffix}"));
+    let paths = variant.checkin_paths(suffix);
     let mut last = json!({"code": -1, "message": "无可用签到路径"});
     for (index, path) in paths.iter().enumerate() {
         let resp = checkin_request_once(path, account, variant).await;
@@ -185,13 +210,22 @@ async fn checkin_request(suffix: &str, account: &Value) -> Value {
 
 /// 成功的状态响应 → 结果对象；非成功返回 None。
 fn status_from_response(resp: &Value) -> Option<Value> {
-    let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let code = response_code(resp).unwrap_or(-1);
+    if code == 1001 {
+        return Some(json!({
+            "ok": true,
+            "active": true,
+            "todayCheckedIn": true,
+            "raw": resp.get("data").cloned().unwrap_or_else(|| json!({})),
+        }));
+    }
     if code != 0 && code != 200 {
         return None;
     }
     let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
     Some(json!({
         "ok": true,
+        "active": data.get("active").and_then(Value::as_bool),
         "todayCheckedIn": data.get("today_checked_in")
             .or_else(|| data.get("todayCheckedIn"))
             .and_then(|v| v.as_bool())
@@ -200,35 +234,48 @@ fn status_from_response(resp: &Value) -> Option<Value> {
     }))
 }
 
-/// 查询签到状态：新接口 checkin-activity-status，失败回退 checkin-status。
-///
-/// `checkin-activity-status` / `checkin-status` 是**国内版专有**接口；国际版没有
-/// 对应实现（也没有签到本身）。因此国际版不发起任何请求，直接返回
-/// `statusUnsupported: true`；签到链路的其它入口在 `checkin_account` 处统一跳过。
-pub async fn get_checkin_status(account: &Value) -> Value {
-    if variant_of(account) == WbVariant::Cn {
-        let resp = checkin_request("/checkin-activity-status", account).await;
-        if let Some(status) = status_from_response(&resp) {
-            return status;
-        }
-        let resp2 = checkin_request("/checkin-status", account).await;
-        if let Some(status) = status_from_response(&resp2) {
-            return status;
-        }
-        let code2 = resp2.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-        return json!({
-            "ok": false,
-            "error": resp2.get("message")
-                .or_else(|| resp2.get("msg"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(&format!("code={code2}"))
-                .to_string(),
-        });
+/// 业务 / 探测结果中的「未开放签到」：ownApp 探活成功、1003 活动未开放或 inactive 文案。
+fn inactive_from_response(resp: &Value) -> Option<Value> {
+    let code = response_code(resp).unwrap_or(-1);
+    let msg = response_message(resp);
+    if !(is_own_app_response(resp) || code == 1003 || is_inactive_message(&msg)) {
+        return None;
     }
+    let message = if msg.trim().is_empty() {
+        "当前未开放签到活动".to_string()
+    } else {
+        msg
+    };
+    Some(json!({"ok": false, "inactive": true, "message": message}))
+}
+
+/// 查询签到状态：新接口 checkin-activity-status，失败回退 checkin-status（两档位同构）。
+pub async fn get_checkin_status(account: &Value) -> Value {
+    let resp = checkin_request("/checkin-activity-status", account).await;
+    if let Some(status) = status_from_response(&resp) {
+        if status.get("active").and_then(Value::as_bool) == Some(false) {
+            return json!({"ok": false, "inactive": true, "message": "当前未开放签到活动"});
+        }
+        return status;
+    }
+    if let Some(inactive) = inactive_from_response(&resp) {
+        return inactive;
+    }
+    let resp2 = checkin_request("/checkin-status", account).await;
+    if let Some(status) = status_from_response(&resp2) {
+        if status.get("active").and_then(Value::as_bool) == Some(false) {
+            return json!({"ok": false, "inactive": true, "message": "当前未开放签到活动"});
+        }
+        return status;
+    }
+    if let Some(inactive) = inactive_from_response(&resp2) {
+        return inactive;
+    }
+    let code2 = response_code(&resp2).unwrap_or(-1);
+    let message = response_message(&resp2);
     json!({
         "ok": false,
-        "statusUnsupported": true,
-        "error": "该档位暂无签到状态接口",
+        "error": if message.trim().is_empty() { format!("code={code2}") } else { message },
     })
 }
 
@@ -237,7 +284,7 @@ pub async fn get_checkin_status_for_display(account: &Value) -> Value {
     with_auto_checkin_preference(account, &load_checkin_config(), get_checkin_status(account)).await
 }
 
-/// 国际版「功能不可用」类业务提示：签到活动未开启 / 未开放 / 已过期。
+/// 「功能不可用」类业务提示（两档位通用）：签到活动未开启 / 未开放 / 已过期。
 fn is_inactive_message(message: &str) -> bool {
     let raw = message.to_lowercase();
     [
@@ -252,28 +299,25 @@ fn is_inactive_message(message: &str) -> bool {
     .any(|keyword| raw.contains(keyword))
 }
 
-/// 执行签到（POST daily-checkin）；服务端返回已签到提示按成功处理。
+/// 执行签到（POST daily-checkin）；服务端返回已签到 / 无资格 / 活动未开放按业务结果处理。
 pub async fn perform_checkin(account: &Value) -> Value {
-    let variant = variant_of(account);
     let resp = checkin_request("/daily-checkin", account).await;
-    let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let code = response_code(&resp).unwrap_or(-1);
     if code == 0 || code == 200 {
         return json!({"ok": true, "raw": resp.get("data").cloned().unwrap_or_else(|| json!({}))});
     }
-    let msg = resp
-        .get("message")
-        .or_else(|| resp.get("msg"))
-        .and_then(|v| v.as_str())
-        .unwrap_or(&format!("code={code}"))
-        .to_string();
-    // 幂等业务码（已签到）保持既有 `already` 语义，两档位一致。
-    if msg.contains("已签到") || msg.to_lowercase().contains("repeat") {
+    let msg = response_message(&resp);
+    let msg = if msg.trim().is_empty() {
+        format!("code={code}")
+    } else {
+        msg
+    };
+    // 幂等业务码（已签到）：1001 与既有文案口径都按成功处理。
+    if code == 1001 || msg.contains("已签到") || msg.to_lowercase().contains("repeat") {
         return json!({"ok": true, "already": true, "message": msg});
     }
-    // 国际版「功能未开启 / 未开放 / 已过期 / inactive」= 该档位未开放签到，
-    // 归类为新增结果 `inactive`：绝不伪造成 success。仅对国际版生效，
-    // 国内版保持既有 error 归类（零回归）。
-    if variant == WbVariant::Ai && is_inactive_message(&msg) {
+    // 1002 无资格 / ownApp 探活成功 / 1003 活动未开放：均属于「当前不可签」，不是失败。
+    if code == 1002 || code == 1003 || is_own_app_response(&resp) || is_inactive_message(&msg) {
         return json!({"ok": false, "inactive": true, "message": msg});
     }
     json!({"ok": false, "error": msg})
@@ -283,9 +327,17 @@ fn decide_from_status(status: &Value) -> StatusDecision {
     // 没有状态查询接口的档位允许直接提交一次 daily-checkin，而不是把账号判成失败
     // 并让调度反复重试。安全性来自 daily-checkin 自身的幂等性——重复提交会返回
     // 「已签到」，因此这里不可能产生重复签到；结果也不会被伪造成 success。
-    // 国际版当前在 `checkin_account` 入口即被跳过，此分支保留为防御。
     if status.get("statusUnsupported").and_then(Value::as_bool) == Some(true) {
         return StatusDecision::Submit;
+    }
+    if status.get("inactive").and_then(Value::as_bool) == Some(true) {
+        return StatusDecision::Inactive(
+            status
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("当前未开放签到活动")
+                .to_string(),
+        );
     }
     if status.get("ok").and_then(Value::as_bool) != Some(true) {
         return StatusDecision::Error(
@@ -303,22 +355,32 @@ fn decide_from_status(status: &Value) -> StatusDecision {
     }
 }
 
+/// 记录「未开放签到」：既不算成功也不算失败；写入日志是为了让「今天是否已全部签到」
+/// 跨重启知道该账号今天已有终态结论，托盘不会整天提示可签到。
+fn record_inactive(acc: &Value, message: &str) -> Value {
+    add_checkin_log(&json!({
+        "ts": now_ms(),
+        "accountId": acc.get("id").cloned().unwrap_or(Value::Null),
+        "email": account_display_name(acc),
+        "variant": variant_of(acc).as_str(),
+        "result": "inactive",
+        "error": message,
+    }));
+    json!({"result": "inactive", "inactive": true, "message": message})
+}
+
 /// 对单个账号执行完整签到流程：惰性刷新 → 查状态 → 未签到时提交 → 写提交日志。
 pub async fn checkin_account(account: &Value) -> Value {
     let Some(_account_guard) = AccountRunGuard::try_acquire(account) else {
         return json!({"result": "error", "error": "该账号正在签到，请稍后再试"});
     };
-    // 国际版没有签到接口：自动周期、一键签到与单账号签到的公开入口都在这里汇聚，
-    // 统一短路以确保不向任何签到接口发起请求。
-    if !variant_of(account).supports_checkin() {
-        return json!({"result": "skipped", "reason": "unsupported_variant"});
-    }
     let cfg = load_checkin_config();
     let acc = ensure_fresh_token(account.clone(), &cfg).await;
     let variant = variant_of(&acc).as_str();
     let status = get_checkin_status(&acc).await;
     match decide_from_status(&status) {
         StatusDecision::Already => return json!({"result": "already"}),
+        StatusDecision::Inactive(message) => return record_inactive(&acc, &message),
         StatusDecision::Error(error) => {
             return json!({"result": "error", "error": error});
         }
@@ -335,14 +397,11 @@ pub async fn checkin_account(account: &Value) -> Value {
     });
     let res = perform_checkin(&acc).await;
     if res.get("inactive").and_then(|v| v.as_bool()) == Some(true) {
-        // inactive 语义（新增）：既不能记为成功，也不应让统计页计为失败，
-        // 因此**不写签到日志**（写了必然被算作 success 或 failed 之一），
-        // 也不做任何重试；结果对象显式带 inactive: true 供上层区分。
-        return json!({
-            "result": "inactive",
-            "inactive": true,
-            "message": res.get("message").cloned().unwrap_or(Value::Null),
-        });
+        let message = res
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("当前未开放签到活动");
+        return record_inactive(&acc, message);
     }
     let result = if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         if res.get("already").and_then(|v| v.as_bool()) == Some(true) {
@@ -565,7 +624,7 @@ fn logs_answered_window(logs: &[Value], account: &Value, since: i64) -> bool {
         }
         if !matches!(
             entry.get("result").and_then(Value::as_str),
-            Some("success" | "already")
+            Some("success" | "already" | "inactive")
         ) {
             return false;
         }
@@ -765,10 +824,10 @@ pub fn all_accounts_checked_in_today() -> bool {
 
 /// 判定「今天是否所有应签到的账号都已签到」。
 ///
-/// 只有允许自动签到的账号（见 `allows_auto_checkin`）参与判定：国际版没有签到接口，
-/// 关闭自动签到的账号也不会产生签到日志，若把它们算进来，托盘会永远显示「可签到」。
-/// 有账号但没有任何账号需要签到（例如只装了国际版、或全部关闭自动签到）时视为无需
-/// 签到，返回 true；账号库为空仍返回 false，保留「一键签到」入口。
+/// 只有允许自动签到的账号（见 `allows_auto_checkin`）参与判定：关闭自动签到的账号
+/// 不会产生签到日志，若把它们算进来，托盘会永远显示「可签到」。有账号但没有任何账号
+/// 需要签到（全部关闭自动签到）时视为无需签到，返回 true；账号库为空仍返回 false。
+/// `inactive` 表示服务端当天已给出「活动未开放 / 无资格」的终态结论，同样不再提示。
 pub fn accounts_checked_in_today(
     accounts: &[Value],
     logs: &[Value],
@@ -790,7 +849,7 @@ pub fn accounts_checked_in_today(
             return false;
         };
         latest_today_result(logs, id, today)
-            .map(|result| result == "success" || result == "already")
+            .map(|result| matches!(result, "success" | "already" | "inactive"))
             .unwrap_or(false)
     })
 }
@@ -841,7 +900,7 @@ fn latest_today_result<'a>(logs: &'a [Value], account_id: &str, today: &str) -> 
 ///
 /// `variant = None` 覆盖全部档位（设置页与托盘「立即签到」语义）；
 /// 显式传入时只处理该档位（账号页按当前档位触发，避免跨档位误签到）。
-/// 无论哪种取值，都只处理支持签到的档位：国际版没有签到接口，绝不发起请求；
+/// 无论哪种取值，都只处理支持签到的档位（目前两档位均支持）；
 /// 关闭自动签到的账号同样跳过，并逐账号返回 skipped 原因。
 ///
 /// `respect_window` 只由账号页「刷新并签到」传 `true`：窗口生效且当前不在
@@ -964,18 +1023,18 @@ mod tests {
             json!({"id": "legacy-account"}),
         ];
         let legacy = auto_checkin_accounts(accounts.clone(), &json!({}));
-        assert_eq!(
-            legacy,
-            vec![
-                accounts[0].clone(),
-                accounts[1].clone(),
-                accounts[3].clone()
-            ]
-        );
+        assert_eq!(legacy, accounts);
 
         let cfg = json!({"excluded_account_ids": ["cn-excluded", "deleted-account", "shared@example.com"]});
         let eligible = auto_checkin_accounts(accounts.clone(), &cfg);
-        assert_eq!(eligible, vec![accounts[1].clone(), accounts[3].clone()]);
+        assert_eq!(
+            eligible,
+            vec![
+                accounts[1].clone(),
+                accounts[2].clone(),
+                accounts[3].clone()
+            ]
+        );
         // 排除设置不影响「是否支持签到」；单账号手动签到不经过名单过滤。
         assert!(variant_of(&accounts[0]).supports_checkin());
         assert!(!allows_auto_checkin(&accounts[0], &cfg));
@@ -1064,41 +1123,37 @@ mod tests {
         assert!(!is_inactive_message(""));
     }
 
-    /// 国际版「未开放 / 已过期」类业务码不得触发 token 刷新与重试（P1-1）。
-    ///
-    /// `checkin_request_once` 的刷新/重试是唯一会产生副作用的分支，这里直接对
-    /// 该分支的前置判定（纯函数）做断言：命中即原样返回，不会走到
-    /// `refresh_account_token` + 重发。
+    /// 业务提示（未开放 / 已过期 / 无资格）不得触发 token 刷新与重试，
+    /// 也不得被弱关键字误判成鉴权失败；真正的 401 仍保留「一次刷新 + 一次重试」。
     #[test]
-    fn ai_inactive_response_skips_token_refresh_and_retry() {
+    fn inactive_business_responses_skip_token_refresh_and_retry() {
         for resp in [
             json!({"code": 10011, "message": "签到活动已过期"}),
             json!({"code": 1, "msg": "签到未开放"}),
             json!({"code": 1, "message": "Feature not enabled"}),
         ] {
+            for variant in [WbVariant::Cn, WbVariant::Ai] {
+                assert!(
+                    skips_refresh_before_retry(variant, &resp),
+                    "inactive 响应必须先短路: {resp}"
+                );
+            }
+            let msg = response_message(&resp);
+            assert!(is_inactive_message(&msg), "{msg}");
             assert!(
-                skips_refresh_before_retry(WbVariant::Ai, &resp),
-                "国际版 inactive 响应必须先短路: {resp}"
+                !is_unauthorized(&resp),
+                "业务文案不能被当成登录态失效: {resp}"
             );
-            // 同一响应确实会被归类为 inactive（两个判定词表一致）。
-            let msg = resp
-                .get("message")
-                .or_else(|| resp.get("msg"))
-                .and_then(|v| v.as_str())
-                .unwrap();
-            assert!(is_inactive_message(msg), "{msg}");
         }
+        assert!(!is_unauthorized(&json!({
+            "code": 10085,
+            "msg": "token 请求不合法"
+        })));
 
-        // 国内版语义逐字不变：「已过期」仍走既有 is_unauthorized 分支（允许刷新重试）。
-        let cn_resp = json!({"code": 10011, "message": "签到活动已过期"});
-        assert!(!skips_refresh_before_retry(WbVariant::Cn, &cn_resp));
-        assert!(is_unauthorized(&cn_resp));
-
-        // 国际版真正的鉴权失败仍然保留「一次刷新 + 一次重试」。
-        assert!(!skips_refresh_before_retry(
-            WbVariant::Ai,
-            &json!({"code": 401, "message": "token 失效"})
-        ));
+        // 真正的鉴权失败仍然保留「一次刷新 + 一次重试」。
+        let unauthorized = json!({"code": 401, "message": "token 失效"});
+        assert!(is_unauthorized(&unauthorized));
+        assert!(!skips_refresh_before_retry(WbVariant::Ai, &unauthorized));
         // 成功响应不短路（幂等「已签到」照常返回）。
         assert!(!skips_refresh_before_retry(
             WbVariant::Ai,
@@ -1106,31 +1161,45 @@ mod tests {
         ));
     }
 
-    /// 国际版不调用国内版专有的状态接口；国内版保持两次尝试的顺序。
-    #[tokio::test]
-    async fn ai_account_does_not_call_cn_status_endpoints() {
-        let ai = json!({"id": "ai-1", "uid": "u-1", "variant": "ai"});
-        let status = get_checkin_status(&ai).await;
-        assert_eq!(status["ok"], false);
-        assert_eq!(status["statusUnsupported"], true);
-        assert!(status.get("raw").is_none());
-        // 没有产生任何状态查询响应（未发请求）。
-        assert!(status.get("todayCheckedIn").is_none());
+    /// 签到头带上带官方 meter 身份字段（与 Magpie 插件的 billing 头一致）。
+    #[test]
+    fn checkin_headers_include_meter_identity() {
+        let headers = checkin_headers(&json!({
+            "uid": "u-1",
+            "access_token": "at",
+            "domain": "www.workbuddy.ai",
+        }));
+        assert_eq!(headers.get("X-Product").map(String::as_str), Some("SaaS"));
+        assert_eq!(
+            headers.get("X-IDE-Type").map(String::as_str),
+            Some("WorkBuddy")
+        );
+        assert_eq!(headers.get("X-User-Id").map(String::as_str), Some("u-1"));
     }
 
-    /// 国际版没有签到接口：入口即跳过，绝不发起任何请求。
-    ///
-    /// 守卫位于 `load_checkin_config` / `ensure_fresh_token` / 状态查询之前，
-    /// 因此这里既不会触发 token 刷新，也不会触碰任何签到接口。
-    #[tokio::test]
-    async fn ai_account_checkin_is_skipped_without_requests() {
-        let ai = json!({"id": "ai-skip-checkin", "uid": "u-ai", "variant": "ai"});
-        let result = checkin_account(&ai).await;
-        assert_eq!(result["result"], "skipped");
-        assert_eq!(result["reason"], "unsupported_variant");
-        // 不伪装成成功、失败或 inactive。
-        assert!(result.get("error").is_none());
-        assert!(result.get("inactive").is_none());
+    /// 裸 401 探活成功后返回 ownApp 业务结果：归类为 inactive，不得再触发刷新。
+    #[test]
+    fn own_app_probe_result_is_inactive_not_unauthorized() {
+        let resp = json!({
+            "code": 1002,
+            "ownApp": true,
+            "message": "该账号的签到需要在 WorkBuddy 官方 App 内完成",
+        });
+        assert!(is_own_app_response(&resp));
+        assert!(inactive_from_response(&resp).is_some());
+        assert!(skips_refresh_before_retry(WbVariant::Cn, &resp));
+        assert!(!is_unauthorized(&resp));
+    }
+
+    #[test]
+    fn business_codes_are_classified_as_already_inactive_or_error() {
+        let already = status_from_response(&json!({"code": 1001})).expect("1001 -> 已签");
+        assert_eq!(already["todayCheckedIn"], true);
+        assert_eq!(
+            decide_from_status(&json!({"ok": false, "inactive": true, "message": "未开放"})),
+            StatusDecision::Inactive("未开放".to_string())
+        );
+        assert_eq!(decide_from_status(&already), StatusDecision::Already);
     }
 
     /// 状态成功响应解析保持原有结构（国内版零回归）。
@@ -1154,20 +1223,26 @@ mod tests {
         assert_eq!(snake["todayCheckedIn"], false);
     }
 
-    /// 路径候选：国际版先 /billing/meter/... 再回落 /v2/billing/meter/...。
+    /// 路径候选：签到两档位都优先 `/v2/billing/meter/...`；国际版保留 `/billing/...` 兼容回落。
     #[test]
     fn checkin_path_candidates_are_variant_specific() {
         assert_eq!(
-            variant_of(&json!({"variant": "ai"}))
-                .billing_paths(&format!("{CHECKIN_API_PREFIX}/daily-checkin")),
+            variant_of(&json!({"variant": "ai"})).checkin_paths("/daily-checkin"),
             vec![
-                "/billing/meter/daily-checkin",
-                "/v2/billing/meter/daily-checkin"
+                "/v2/billing/meter/daily-checkin",
+                "/billing/meter/daily-checkin"
             ]
         );
         assert_eq!(
-            variant_of(&json!({})).billing_paths(&format!("{CHECKIN_API_PREFIX}/daily-checkin")),
+            variant_of(&json!({})).checkin_paths("/daily-checkin"),
             vec!["/v2/billing/meter/daily-checkin"]
+        );
+        assert_eq!(
+            variant_of(&json!({"variant": "ai"})).checkin_paths("/checkin-activity-status"),
+            vec![
+                "/v2/billing/meter/checkin-activity-status",
+                "/billing/meter/checkin-activity-status"
+            ]
         );
     }
 
@@ -1196,6 +1271,10 @@ mod tests {
         assert!(is_unauthorized(&json!({"code": 401})));
         assert!(is_unauthorized(&json!({"code": 403})));
         assert!(!is_unauthorized(&json!({"code": 0})));
+        assert!(!is_unauthorized(&json!({
+            "code": 10011,
+            "message": "签到活动已过期"
+        })));
     }
 
     #[test]
@@ -1247,28 +1326,47 @@ mod tests {
         ));
     }
 
-    /// 国际版账号不会有签到日志，不得让托盘永远显示「可签到」。
+    /// 两档位都参与「今天是否已全部签到」判定；服务端明确返回 inactive 视为当天已答。
     #[test]
-    fn checked_in_today_ignores_variants_without_checkin() {
+    fn checked_in_today_counts_inactive_as_answered_for_both_variants() {
         let today = date_str(Some(1_700_000_000_000));
-        let logs = vec![json!({
-            "accountId": "cn-1",
-            "result": "success",
-            "ts": 1_700_000_000_000_i64
-        })];
+        let logs = vec![
+            json!({
+                "accountId": "cn-1",
+                "result": "success",
+                "ts": 1_700_000_000_000_i64
+            }),
+            json!({
+                "accountId": "ai-1",
+                "result": "inactive",
+                "ts": 1_700_000_000_000_i64
+            }),
+        ];
 
-        // 仅国际版账号：没有待签到项，不再提示「可签到」。
+        // 仅国际版且无记录：仍需签到（两档位都支持，不再被静默跳过）。
         let ai_only = vec![json!({"id": "ai-1", "variant": "ai"})];
-        assert!(accounts_checked_in_today(&ai_only, &[], &today, &json!({})));
+        assert!(!accounts_checked_in_today(
+            &ai_only,
+            &[],
+            &today,
+            &json!({})
+        ));
+        // 国际版当天得到 inactive 终态结论后不再提示「可签到」。
+        assert!(accounts_checked_in_today(
+            &ai_only,
+            &logs,
+            &today,
+            &json!({})
+        ));
 
-        // 国内版已签 + 国际版无日志：国际版不拖累判定。
+        // 国内版已签 + 国际版 inactive：全部已答。
         let mixed = vec![
             json!({"id": "cn-1", "variant": "cn"}),
             json!({"id": "ai-1", "variant": "ai"}),
         ];
         assert!(accounts_checked_in_today(&mixed, &logs, &today, &json!({})));
 
-        // 国内版未签 + 国际版无日志：仍需签到。
+        // 国内版未签 + 国际版 inactive：仍需签到。
         let pending_cn = vec![
             json!({"id": "cn-2", "variant": "cn"}),
             json!({"id": "ai-1", "variant": "ai"}),

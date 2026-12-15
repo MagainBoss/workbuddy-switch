@@ -247,7 +247,7 @@ function recomputeLocalStats(
     if (event.kind !== "checkin" || event.date !== today) continue;
     if (event.result === "success") todaySuccess += 1;
     else if (event.result === "already") todayAlready += 1;
-    else todayFailed += 1;
+    else if (event.result !== "inactive") todayFailed += 1;
     if ((event.result === "success" || event.result === "already") && event.accountId) {
       checkedIn.add(event.accountId);
     }

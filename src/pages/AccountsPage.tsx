@@ -243,7 +243,7 @@ export default function AccountsPage() {
   const checkinAvailable = variantSupportsCheckin(variant);
   /** 旅行 chip 与旅行状态轮询只在自动旅行开启后生效（配置未读到 = 未开启）。 */
   const autoTravelEnabled = travelAvailable && autoTravelConfig?.enabled === true;
-  /** 刷新按钮文案：国际版没有签到接口，只刷新积分。 */
+  /** 刷新按钮文案：两档位均支持签到时刷新积分并签到。 */
   const refreshCreditsLabel = checkinAvailable ? "刷新全部账号积分并签到（仅在签到时间段内签到；忽略已关闭自动签到的账号）" : "刷新全部账号积分";
   /** 关闭自动签到的账号 id（配置未读到/读取失败 = 空名单）。 */
   const excludedCheckinIds = useMemo(
@@ -403,7 +403,7 @@ export default function AccountsPage() {
     };
   }, [accounts.length, variant, enabledTools]);
 
-  // 配置就绪后查询未关闭自动签到的账号；国际版没有签到接口，不查询状态。
+  // 配置就绪后查询未关闭自动签到的账号（两档位均支持签到）。
   useEffect(() => {
     if (!autoCheckinAccountIds.length) return;
     let cancelled = false;

@@ -1079,7 +1079,6 @@ fn ide_source(
 /// CodeBuddy IDE aggregates.
 /// `days` is interpreted in Rust using the same millisecond clock for every source.
 pub fn get_statistics(days: Option<i64>) -> Value {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let generated_at = crate::modules::config::now_ms();
     let range_days = match days {
         Some(7) => Some(7),
@@ -1097,7 +1096,12 @@ pub fn get_statistics(days: Option<i64>) -> Value {
             // 国际版独立 source：不与国内版混算（不同账号体系）。
             source_from_roots(&variant_source_roots(WbVariant::Ai), "workbuddy-ai", cutoff, false),
             // 请求明细目前只对 CodeBuddy CLI 开放（见 spec 的 requests 契约）。
-            source(home.join(".codebuddy/projects"), "codebuddy-cli", cutoff, true),
+            source(
+                crate::modules::config::codebuddy_config_dir().join("projects"),
+                "codebuddy-cli",
+                cutoff,
+                true,
+            ),
             ide_source(
                 codebuddy_extension_data_dir(),
                 "codebuddy-ide",

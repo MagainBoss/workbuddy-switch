@@ -128,6 +128,8 @@ fn is_definitive_rejection(code: i64, message: &str) -> bool {
         "invalid refresh token",
         "token has been revoked",
         "session doesn't have required client",
+        // 实测 `10000:token format error`：refresh token 格式已损坏，重试无意义。
+        "token format error",
     ]
     .iter()
     .any(|needle| message.contains(needle))
@@ -719,6 +721,7 @@ mod tests {
         ));
         assert!(is_definitive_rejection(401, "unauthorized"));
         assert!(is_definitive_rejection(400, "invalid_grant"));
+        assert!(is_definitive_rejection(10000, "10000:token format error"));
         // 瞬时失败：断网、网关错误、限流、空响应。
         assert!(!is_definitive_rejection(
             -1,
