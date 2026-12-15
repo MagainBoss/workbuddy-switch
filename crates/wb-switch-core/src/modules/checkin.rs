@@ -132,7 +132,7 @@ fn checkin_headers(account: &Value) -> HashMap<String, String> {
 /// 该响应是否应在刷新/重试判定**之前**原样返回（业务结果，不是鉴权失败）。
 fn skips_refresh_before_retry(_variant: WbVariant, resp: &Value) -> bool {
     let code = response_code(resp).unwrap_or(-1);
-    if matches!(code, 1001 | 1002 | 1003) || is_own_app_response(resp) {
+    if matches!(code, 1001..=1003) || is_own_app_response(resp) {
         return true;
     }
     let msg = response_message(resp);
