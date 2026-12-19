@@ -8,8 +8,8 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 use crate::modules::config::{
-    env_config_dir, home_dir, CHECKIN_API_PREFIX, WORKBUDDY_API_ENDPOINT, WORKBUDDY_API_PREFIX,
-    WORKBUDDY_CONFIG_DIR_ENV, WORKBUDDY_PLATFORM,
+    env_config_dir, home_dir, CHECKIN_API_PREFIX, WORKBUDDY_AI_CONFIG_DIR_ENV,
+    WORKBUDDY_API_ENDPOINT, WORKBUDDY_API_PREFIX, WORKBUDDY_CONFIG_DIR_ENV, WORKBUDDY_PLATFORM,
 };
 
 /// 国际版 API 基址。
@@ -31,8 +31,16 @@ const AI_AUTH_FILE_NAME: &str = "workbuddy-desktop-ai.info";
 const CN_DATA_ROOT: &str = ".workbuddy";
 const AI_DATA_ROOT: &str = ".workbuddy-ai";
 
-const CN_WINDOWS_IMAGES: [&str; 1] = ["WorkBuddy"];
-const AI_WINDOWS_IMAGES: [&str; 1] = ["WorkBuddyAI"];
+/// Windows 进程映像名（启动器 + 5.12.3 起版本化布局里的主进程 `-app.exe`）。
+/// 顺序固定：第 0 项是安装根目录下的启动器（默认启动路径也用它）。
+const CN_WINDOWS_IMAGES: [&str; 2] = ["WorkBuddy", "WorkBuddy-app"];
+const AI_WINDOWS_IMAGES: [&str; 2] = ["WorkBuddyAI", "WorkBuddyAI-app"];
+/// 5.12.3+ 版本化布局 `<安装根>/versions/<版本>/<name>-app.exe` 里的主进程映像名。
+const CN_WINDOWS_APP_IMAGES: [&str; 1] = ["WorkBuddy-app"];
+const AI_WINDOWS_APP_IMAGES: [&str; 1] = ["WorkBuddyAI-app"];
+/// Windows 安装根目录名（`%LOCALAPPDATA%\Programs\<名>` 等处的目录名；与进程映像名区分）。
+const CN_WINDOWS_INSTALL_DIRS: [&str; 1] = ["WorkBuddy"];
+const AI_WINDOWS_INSTALL_DIRS: [&str; 1] = ["WorkBuddyAI"];
 
 const CN_MACOS_APPS: [&str; 1] = ["WorkBuddy.app"];
 const AI_MACOS_APPS: [&str; 1] = ["WorkBuddy AI.app"];
@@ -226,18 +234,45 @@ impl WbVariant {
     // -----------------------------------------------------------------------
     // 本地
     // -----------------------------------------------------------------------
-    /// 官方登录态文件路径（两档位同目录、不同文件）。
+    /// 官方登录态文件路径（当前客户端实际在读的那一份）。
+    ///
+    /// WorkBuddy 5.13 起客户端把登录态从 `.../CodeBuddyExtension/Data/Public/auth`
+    /// 迁到 `<数据根>/auth`（CN 5.13.0 实证），在新目录留下 `.migrated` 标记，此后
+    /// **不再读旧位置**。这里按「新位置已有登录文件 / 退出标记 / 迁移标记 → 新位置；
+    /// 否则旧位置」解析，让 5.12 及更早客户端继续可用；每次现查，升级客户端无需重启。
     pub fn auth_file_path(self) -> PathBuf {
-        self.auth_file_path_at(&home_dir(), HostOs::current())
+        let modern = self.auth_file_path_modern();
+        let legacy = self.auth_file_path_legacy();
+        resolve_active_auth_file_path(&modern, &legacy)
     }
 
-    fn auth_file_path_at(self, home: &Path, os: HostOs) -> PathBuf {
+    /// 5.13+ 的登录态文件：`<数据根>/auth/<文件名>`（与客户端 `resolveAuthStorageDirectory` 一致）。
+    pub fn auth_file_path_modern(self) -> PathBuf {
+        self.data_root().join("auth").join(self.auth_file_name())
+    }
+
+    /// 5.12 及更早的旧位置：`.../CodeBuddyExtension/Data/Public/auth/<文件名>`。
+    pub fn auth_file_path_legacy(self) -> PathBuf {
+        self.legacy_auth_file_path_at(&home_dir(), HostOs::current())
+    }
+
+    fn legacy_auth_file_path_at(self, home: &Path, os: HostOs) -> PathBuf {
         let dir = match os {
             HostOs::Macos => "Library/Application Support/CodeBuddyExtension/Data/Public/auth",
             HostOs::Windows => "AppData/Local/CodeBuddyExtension/Data/Public/auth",
             HostOs::Linux => ".local/share/CodeBuddyExtension/Data/Public/auth",
         };
         home.join(dir).join(self.auth_file_name())
+    }
+
+    /// 切换写回的目标文件集合（不含备份）。
+    ///
+    /// - 已迁到新位置 → 只写新位置（旧位置客户端已不读）；
+    /// - 只有旧位置有登录态 → 只写旧位置（兼容 5.12 及更早，行为与改造前一致）；
+    /// - 两处都没有（从未登录 / 全新安装）→ 新旧都写：客户端版本未知时两边都覆盖到，
+    ///   客户端只会读它认的那一份。
+    pub fn auth_file_write_targets(self) -> Vec<PathBuf> {
+        auth_file_write_targets_for(&self.auth_file_path_modern(), &self.auth_file_path_legacy())
     }
 
     /// 登录态文件名。
@@ -256,13 +291,15 @@ impl WbVariant {
 
     /// 客户端数据根。
     ///
-    /// 国内版支持 `WORKBUDDY_CONFIG_DIR` 重定向（与 Magpie / 官方客户端一致）；国际版
-    /// 固定 `~/.workbuddy-ai`，**故意不读**该变量——否则会写进国内版的数据目录。
+    /// 国内版支持 `WORKBUDDY_CONFIG_DIR` 重定向（与 Magpie / 官方客户端一致）；
+    /// 国际版支持自己的 `WORKBUDDY_AI_CONFIG_DIR`，**故意不读** `WORKBUDDY_CONFIG_DIR`
+    /// ——否则会写进国内版的数据目录。未设置时分别固定 `~/.workbuddy` / `~/.workbuddy-ai`。
     pub fn data_root(self) -> PathBuf {
         match self {
             Self::Cn => env_config_dir(WORKBUDDY_CONFIG_DIR_ENV)
                 .unwrap_or_else(|| home_dir().join(CN_DATA_ROOT)),
-            Self::Ai => home_dir().join(AI_DATA_ROOT),
+            Self::Ai => env_config_dir(WORKBUDDY_AI_CONFIG_DIR_ENV)
+                .unwrap_or_else(|| home_dir().join(AI_DATA_ROOT)),
         }
     }
 
@@ -275,12 +312,36 @@ impl WbVariant {
     // 应用身份
     // -----------------------------------------------------------------------
 
-    /// Windows 映像名（精确等价匹配，忽略 `.exe` 与大小写）。
+    /// Windows 进程映像名（精确等价匹配，忽略 `.exe` 与大小写）。
+    ///
+    /// 含 5.12.3+/5.13 版本化布局的 `-app.exe` 主进程：启动器 `WorkBuddy.exe` 拉起后退出，
+    /// 实际常驻的是 `versions/<版本>/WorkBuddy-app.exe`（国际版 `WorkBuddyAI-app.exe`）。
     pub fn windows_image_names(self) -> &'static [&'static str] {
         match self {
             Self::Cn => &CN_WINDOWS_IMAGES,
             Self::Ai => &AI_WINDOWS_IMAGES,
         }
+    }
+
+    /// 5.12.3+ 版本化目录里的主进程映像名（`versions/<版本>/<名>-app.exe`）。
+    pub fn windows_app_image_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Cn => &CN_WINDOWS_APP_IMAGES,
+            Self::Ai => &AI_WINDOWS_APP_IMAGES,
+        }
+    }
+
+    /// Windows 安装根目录名（`%LOCALAPPDATA%\Programs\<目录名>` 等）。
+    pub fn windows_install_dir_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Cn => &CN_WINDOWS_INSTALL_DIRS,
+            Self::Ai => &AI_WINDOWS_INSTALL_DIRS,
+        }
+    }
+
+    /// Windows 根启动器文件名（如 `WorkBuddy.exe`）：启动与默认回落路径用它。
+    pub fn windows_launcher_exe_name(self) -> String {
+        format!("{}.exe", self.windows_image_names()[0])
     }
 
     /// macOS app 名（候选目录与进程模式的主名）。
@@ -343,6 +404,58 @@ impl WbVariant {
     /// 必须探测数据根的实际能力（design D6）。
     pub fn supports_session_copy(self) -> bool {
         crate::modules::session::session_copy_supported_at(&self.data_root())
+    }
+}
+
+/// 认证文件同名前缀的标记路径：`<文件名>.info` → `<文件名>.info<suffix>`。
+///
+/// 标记是追加后缀而不是替换扩展名（官方 `workbuddy-desktop.info.logged-out` /
+/// `.info.migrated`）。
+pub fn auth_marker_path(auth_path: &Path, suffix: &str) -> PathBuf {
+    let mut marker = auth_path.as_os_str().to_os_string();
+    marker.push(suffix);
+    PathBuf::from(marker)
+}
+
+/// WorkBuddy 退出标记路径：标记存在时客户端无视 `.info` 当作未登录，切换写入后须清理。
+pub fn auth_logout_marker_path(auth_path: &Path) -> PathBuf {
+    auth_marker_path(auth_path, ".logged-out")
+}
+
+/// WorkBuddy 5.13 把凭据从旧目录复制到 `<数据根>/auth` 时留下的迁移标记路径。
+pub fn auth_migrated_marker_path(auth_path: &Path) -> PathBuf {
+    auth_marker_path(auth_path, ".migrated")
+}
+
+/// 新位置是否已有客户端产生的状态：登录文件、退出标记或迁移标记任一存在。
+///
+/// 只看这些文件而不是「新目录存在」：避免空的/残留的新目录在 5.12 客户端上遮住
+/// 旧位置里的真登录态（cc-switch #10428 的真机口径）。
+pub fn auth_path_is_modern(modern_path: &Path) -> bool {
+    modern_path.is_file()
+        || auth_logout_marker_path(modern_path).exists()
+        || auth_migrated_marker_path(modern_path).exists()
+}
+
+/// 解析当前生效的认证文件：客户端已迁到新位置则用新位置，否则回落旧位置。
+pub fn resolve_active_auth_file_path(modern_path: &Path, legacy_path: &Path) -> PathBuf {
+    if auth_path_is_modern(modern_path) {
+        modern_path.to_path_buf()
+    } else {
+        legacy_path.to_path_buf()
+    }
+}
+
+/// 切换写回的目标集合（口径见 [`WbVariant::auth_file_write_targets`]）。
+pub fn auth_file_write_targets_for(modern_path: &Path, legacy_path: &Path) -> Vec<PathBuf> {
+    if auth_path_is_modern(modern_path) {
+        vec![modern_path.to_path_buf()]
+    } else if legacy_path.is_file() || auth_logout_marker_path(legacy_path).exists() {
+        vec![legacy_path.to_path_buf()]
+    } else {
+        // 两处都没状态：客户端版本未知（可能是首次登录的旧版，也可能是全新装的 5.13），
+        // 两份都写，客户端只会读它认的那一份。
+        vec![modern_path.to_path_buf(), legacy_path.to_path_buf()]
     }
 }
 
@@ -413,19 +526,19 @@ mod tests {
         let home = Path::new("/home/tester");
         // 比较 Path 而非 to_string_lossy：Windows 的 Path::join 产出 `\` 分隔符，
         // 写死正斜杠的字符串断言会在 Windows 上失败——分隔符不是被测行为的一部分。
-        let cn = WbVariant::Cn.auth_file_path_at(home, HostOs::Macos);
+        let cn = WbVariant::Cn.legacy_auth_file_path_at(home, HostOs::Macos);
         assert_eq!(
             cn,
             home.join("Library/Application Support/CodeBuddyExtension/Data/Public/auth")
                 .join("workbuddy-desktop.info")
         );
-        let cn_win = WbVariant::Cn.auth_file_path_at(home, HostOs::Windows);
+        let cn_win = WbVariant::Cn.legacy_auth_file_path_at(home, HostOs::Windows);
         assert_eq!(
             cn_win,
             home.join("AppData/Local/CodeBuddyExtension/Data/Public/auth")
                 .join("workbuddy-desktop.info")
         );
-        let cn_linux = WbVariant::Cn.auth_file_path_at(home, HostOs::Linux);
+        let cn_linux = WbVariant::Cn.legacy_auth_file_path_at(home, HostOs::Linux);
         assert_eq!(
             cn_linux,
             home.join(".local/share/CodeBuddyExtension/Data/Public/auth")
@@ -433,22 +546,22 @@ mod tests {
         );
 
         for os in [HostOs::Macos, HostOs::Windows, HostOs::Linux] {
-            let ai = WbVariant::Ai.auth_file_path_at(home, os);
+            let ai = WbVariant::Ai.legacy_auth_file_path_at(home, os);
             assert!(
                 ai.to_string_lossy().ends_with("workbuddy-desktop-ai.info"),
                 "国际版文件名: {ai:?}"
             );
             assert_eq!(
                 ai.parent(),
-                WbVariant::Cn.auth_file_path_at(home, os).parent(),
-                "两档位同目录不同文件"
+                WbVariant::Cn.legacy_auth_file_path_at(home, os).parent(),
+                "两档位旧位置同目录不同文件"
             );
         }
     }
 
-    /// 回归：国内版路径与本模块改造前逐字一致。
+    /// 旧位置保持改造前逐字一致；5.13 新位置是 `<数据根>/auth/<文件名>`，两档位互不串档。
     #[test]
-    fn current_platform_auth_path_keeps_cn_default() {
+    fn current_platform_auth_paths_keep_cn_default_and_modern_layout() {
         #[cfg(target_os = "macos")]
         let legacy = home_dir()
             .join("Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
@@ -459,11 +572,119 @@ mod tests {
         let legacy = home_dir()
             .join(".local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
 
-        assert_eq!(WbVariant::Cn.auth_file_path(), legacy);
+        assert_eq!(WbVariant::Cn.auth_file_path_legacy(), legacy);
         assert_ne!(
-            WbVariant::Cn.auth_file_path(),
-            WbVariant::Ai.auth_file_path()
+            WbVariant::Cn.auth_file_path_legacy(),
+            WbVariant::Ai.auth_file_path_legacy()
         );
+
+        let cn_modern = WbVariant::Cn.auth_file_path_modern();
+        assert_eq!(
+            cn_modern,
+            WbVariant::Cn
+                .data_root()
+                .join("auth")
+                .join("workbuddy-desktop.info")
+        );
+        let ai_modern = WbVariant::Ai.auth_file_path_modern();
+        assert_eq!(
+            ai_modern,
+            WbVariant::Ai
+                .data_root()
+                .join("auth")
+                .join("workbuddy-desktop-ai.info")
+        );
+        assert_ne!(cn_modern, ai_modern);
+    }
+
+    /// 5.13 迁移判定：新位置有登录文件 / 退出标记 / 迁移标记 → 用新位置；否则旧位置。
+    /// 写入目标：已迁移只写新位置；只有旧位置有状态只写旧位置；两处都空则两份都写。
+    #[test]
+    fn auth_path_resolution_follows_5_13_migration_markers() {
+        let root = std::env::temp_dir().join(format!(
+            "wb-switch-variant-auth-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let modern_dir = root.join(".workbuddy").join("auth");
+        let legacy_dir = root.join("CodeBuddyExtension").join("auth");
+        std::fs::create_dir_all(&modern_dir).unwrap();
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let modern = modern_dir.join("workbuddy-desktop.info");
+        let legacy = legacy_dir.join("workbuddy-desktop.info");
+
+        // 两处都没有状态：写目标两份都覆盖（客户端版本未知），读仍认旧位置。
+        assert_eq!(resolve_active_auth_file_path(&modern, &legacy), legacy);
+        assert_eq!(
+            auth_file_write_targets_for(&modern, &legacy),
+            vec![modern.clone(), legacy.clone()]
+        );
+
+        // 只有旧位置有登录文件：保持 5.12 行为，只写旧位置。
+        std::fs::write(&legacy, b"{}").unwrap();
+        assert_eq!(resolve_active_auth_file_path(&modern, &legacy), legacy);
+        assert_eq!(
+            auth_file_write_targets_for(&modern, &legacy),
+            vec![legacy.clone()]
+        );
+
+        // 旧位置只有退出标记（5.12 用户主动登出）：仍认旧位置，不能凭空建新位置文件。
+        std::fs::remove_file(&legacy).unwrap();
+        std::fs::write(auth_logout_marker_path(&legacy), "logged-out").unwrap();
+        assert_eq!(resolve_active_auth_file_path(&modern, &legacy), legacy);
+        assert_eq!(
+            auth_file_write_targets_for(&modern, &legacy),
+            vec![legacy.clone()]
+        );
+        std::fs::remove_file(auth_logout_marker_path(&legacy)).unwrap();
+
+        // 新目录存在但没有任何客户端状态（空目录）：不得遮住旧位置。
+        assert_eq!(resolve_active_auth_file_path(&modern, &legacy), legacy);
+        assert_eq!(
+            auth_file_write_targets_for(&modern, &legacy),
+            vec![modern.clone(), legacy.clone()]
+        );
+
+        // 5.13 迁移标记（仅标记，尚未写入登录文件）：按新位置处理。
+        std::fs::write(auth_migrated_marker_path(&modern), "{}").unwrap();
+        assert_eq!(
+            resolve_active_auth_file_path(&modern, &legacy),
+            modern,
+            "迁移标记说明客户端已是 5.13+，应读写新位置"
+        );
+        assert_eq!(
+            auth_file_write_targets_for(&modern, &legacy),
+            vec![modern.clone()]
+        );
+        assert_eq!(
+            auth_migrated_marker_path(&modern),
+            modern_dir.join("workbuddy-desktop.info.migrated"),
+            "迁移标记名是完整文件名追加 .migrated"
+        );
+
+        // 新位置有退出标记（5.13 用户主动登出）：也只认新位置。
+        std::fs::remove_file(auth_migrated_marker_path(&modern)).unwrap();
+        std::fs::write(auth_logout_marker_path(&modern), "logged-out").unwrap();
+        assert_eq!(resolve_active_auth_file_path(&modern, &legacy), modern);
+        assert_eq!(
+            auth_file_write_targets_for(&modern, &legacy),
+            vec![modern.clone()]
+        );
+        std::fs::remove_file(auth_logout_marker_path(&modern)).unwrap();
+
+        // 新位置有登录文件：正常迁移后的日常状态。
+        std::fs::write(&modern, b"{}").unwrap();
+        assert_eq!(resolve_active_auth_file_path(&modern, &legacy), modern);
+        assert_eq!(
+            auth_file_write_targets_for(&modern, &legacy),
+            vec![modern.clone()]
+        );
+        assert_eq!(
+            auth_logout_marker_path(&modern),
+            modern_dir.join("workbuddy-desktop.info.logged-out"),
+            "退出标记名是完整文件名追加 .logged-out"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -495,12 +716,30 @@ mod tests {
 
         assert_eq!(
             WbVariant::Cn.windows_image_names(),
-            ["WorkBuddy"].as_slice()
+            ["WorkBuddy", "WorkBuddy-app"].as_slice()
         );
         assert_eq!(
             WbVariant::Ai.windows_image_names(),
+            ["WorkBuddyAI", "WorkBuddyAI-app"].as_slice()
+        );
+        assert_eq!(
+            WbVariant::Cn.windows_app_image_names(),
+            ["WorkBuddy-app"].as_slice()
+        );
+        assert_eq!(
+            WbVariant::Ai.windows_app_image_names(),
+            ["WorkBuddyAI-app"].as_slice()
+        );
+        assert_eq!(
+            WbVariant::Cn.windows_install_dir_names(),
+            ["WorkBuddy"].as_slice()
+        );
+        assert_eq!(
+            WbVariant::Ai.windows_install_dir_names(),
             ["WorkBuddyAI"].as_slice()
         );
+        assert_eq!(WbVariant::Cn.windows_launcher_exe_name(), "WorkBuddy.exe");
+        assert_eq!(WbVariant::Ai.windows_launcher_exe_name(), "WorkBuddyAI.exe");
         assert_eq!(
             WbVariant::Cn.macos_app_names(),
             ["WorkBuddy.app"].as_slice()
