@@ -221,6 +221,63 @@ fn windows_path(parts: &[&str]) -> PathBuf {
     PathBuf::from(parts.join("\\"))
 }
 
+/// Windows 安装根目录候选（不访问文件系统，便于非 Windows 单测）。
+///
+/// 与 exe 文件名解耦：5.13+ 的 `versions/<版本>/<name>-app.exe` 位于安装根下的子目录，
+/// 而安装根目录名仍是 `WorkBuddy` / `WorkBuddyAI`，不能拿进程映像名当目录名枚举。
+fn windows_install_root_strings(
+    local_appdata: Option<&str>,
+    program_files: Option<&str>,
+    program_files_x86: Option<&str>,
+    username: Option<&str>,
+    drives: &[char],
+    variant: WbVariant,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |p: String| {
+        if !out.iter().any(|e| e == &p) {
+            out.push(p);
+        }
+    };
+    let dirs = variant.windows_install_dir_names();
+
+    if let Some(local) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
+        for dir in dirs {
+            push(format!("{local}\\Programs\\{dir}"));
+        }
+    }
+    if let Some(pf) = program_files.map(str::trim).filter(|s| !s.is_empty()) {
+        for dir in dirs {
+            push(format!("{pf}\\{dir}"));
+        }
+    }
+    if let Some(pf86) = program_files_x86.map(str::trim).filter(|s| !s.is_empty()) {
+        for dir in dirs {
+            push(format!("{pf86}\\{dir}"));
+        }
+    }
+
+    let user = username.map(str::trim).filter(|s| !s.is_empty());
+    for drive in drives {
+        let letter = drive.to_ascii_uppercase();
+        if !letter.is_ascii_alphabetic() {
+            continue;
+        }
+        let root = format!("{letter}:");
+        if let Some(user) = user {
+            for dir in dirs {
+                push(format!(
+                    "{root}\\Users\\{user}\\AppData\\Local\\Programs\\{dir}"
+                ));
+            }
+        }
+        for dir in dirs {
+            push(format!("{root}\\Program Files\\{dir}"));
+        }
+    }
+    out
+}
+
 /// 环境变量默认目录 + 盘符扫描候选（不访问文件系统，便于非 Windows 单测）。
 fn windows_fallback_exe_candidates(
     local_appdata: Option<&str>,
@@ -236,44 +293,114 @@ fn windows_fallback_exe_candidates(
             out.push(p);
         }
     };
-    let mut push_win_dir = |parts: &[&str]| {
-        for exe in windows_exe_names(variant) {
-            let mut wb = parts.to_vec();
-            wb.push(&exe);
-            push(windows_path(&wb));
+    let exes = windows_exe_names(variant);
+    for root in windows_install_root_strings(
+        local_appdata,
+        program_files,
+        program_files_x86,
+        username,
+        drives,
+        variant,
+    ) {
+        for exe in &exes {
+            push(PathBuf::from(format!("{root}\\{exe}")));
         }
+    }
+    out
+}
+
+/// 5.12.3+ 版本化布局：`<根>\versions\<版本>\<name>-app.exe` → 根启动器候选
+/// `<根>\<launcher>.exe` 的字符串（纯字符串运算，不查文件系统，跨平台可测）。
+///
+/// 启动器 `WorkBuddy.exe` / `WorkBuddyAI.exe` 在 5.12+ 只是拉起版本化主进程的 stub；
+/// 停止与进程判活要认 `-app.exe`，启动则优先回到根启动器。
+pub(crate) fn windows_launcher_candidate_for(exe_path: &str, variant: WbVariant) -> Option<String> {
+    let sep = if exe_path.contains('\\') { '\\' } else { '/' };
+    let sep_s = sep.to_string();
+    let parts: Vec<&str> = exe_path.split(['\\', '/']).collect();
+    let n = parts.len();
+    if n < 4 || parts[n - 1].is_empty() || parts[n - 2].is_empty() {
+        return None;
+    }
+    if !parts[n - 3].eq_ignore_ascii_case("versions") {
+        return None;
+    }
+    let file_stem = image_stem(parts[n - 1]);
+    if !variant
+        .windows_app_image_names()
+        .iter()
+        .any(|candidate| file_stem.eq_ignore_ascii_case(candidate))
+    {
+        return None;
+    }
+    let root = parts[..n - 3].join(&sep_s);
+    if root.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{root}{sep}{}",
+        variant.windows_launcher_exe_name()
+    ))
+}
+
+/// 若 exe 是版本化目录里的 `-app.exe` 且根启动器存在，改用根启动器（启动器负责版本
+/// 激活与单例逻辑，直接起 `-app.exe` 会绕开它）；否则原样返回。
+#[cfg(target_os = "windows")]
+fn prefer_windows_launcher_for(exe: &Path, variant: WbVariant) -> PathBuf {
+    if let Some(candidate) = windows_launcher_candidate_for(&exe.to_string_lossy(), variant) {
+        let launcher = PathBuf::from(candidate);
+        if launcher.is_file() {
+            return launcher;
+        }
+    }
+    exe.to_path_buf()
+}
+
+/// 扫描安装根 `versions/*` 下的 `-app.exe`（按版本号降序，同版本里各映像名都保留）。
+#[cfg(target_os = "windows")]
+fn windows_versioned_app_exe_candidates(variant: WbVariant) -> Vec<PathBuf> {
+    let local = std::env::var("LOCALAPPDATA").ok();
+    let pf = std::env::var("PROGRAMFILES").ok();
+    let pf86 = std::env::var("PROGRAMFILES(X86)").ok();
+    let user = std::env::var("USERNAME").ok();
+    let drives = existing_windows_drives();
+    let roots = windows_install_root_strings(
+        local.as_deref(),
+        pf.as_deref(),
+        pf86.as_deref(),
+        user.as_deref(),
+        &drives,
+        variant,
+    );
+    let version_key = |path: &Path| -> Vec<u64> {
+        path.file_name()
+            .map(|name| {
+                name.to_string_lossy()
+                    .split(['.', '-', '_'])
+                    .filter_map(|part| part.parse::<u64>().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
     };
-
-    if let Some(local) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
-        for dir in variant.windows_image_names() {
-            push_win_dir(&[local, "Programs", dir]);
-        }
-    }
-    if let Some(pf) = program_files.map(str::trim).filter(|s| !s.is_empty()) {
-        for dir in variant.windows_image_names() {
-            push_win_dir(&[pf, dir]);
-        }
-    }
-    if let Some(pf86) = program_files_x86.map(str::trim).filter(|s| !s.is_empty()) {
-        for dir in variant.windows_image_names() {
-            push_win_dir(&[pf86, dir]);
-        }
-    }
-
-    let user = username.map(str::trim).filter(|s| !s.is_empty());
-    for drive in drives {
-        let letter = drive.to_ascii_uppercase();
-        if !letter.is_ascii_alphabetic() {
+    let mut out = Vec::new();
+    for root in roots {
+        let versions_dir = Path::new(&root).join("versions");
+        let Ok(entries) = std::fs::read_dir(&versions_dir) else {
             continue;
-        }
-        let root = format!("{letter}:");
-        if let Some(user) = user {
-            for dir in variant.windows_image_names() {
-                push_win_dir(&[&root, "Users", user, "AppData", "Local", "Programs", dir]);
+        };
+        let mut version_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        version_dirs.sort_by_key(|path| std::cmp::Reverse(version_key(path)));
+        for dir in version_dirs {
+            for image in variant.windows_app_image_names() {
+                let candidate = dir.join(format!("{image}.exe"));
+                if candidate.is_file() {
+                    out.push(candidate);
+                }
             }
-        }
-        for dir in variant.windows_image_names() {
-            push_win_dir(&[&root, "Program Files", dir]);
         }
     }
     out
@@ -634,27 +761,43 @@ fn windows_registry_exe_candidates(variant: WbVariant) -> Vec<PathBuf> {
     parse_windows_registry_path_lines(&stdout, variant)
 }
 
-/// Windows：动态查找 WorkBuddy 可执行文件路径。
+/// Windows：动态查找 WorkBuddy 可执行文件路径（启动用）。
 ///
 /// 顺序：运行中进程 Path → 上次成功路径缓存 → 注册表 App Paths / Uninstall
-/// （含 WOW6432Node、DisplayIcon）→ LOCALAPPDATA/Program Files 与各盘符常见目录。
+/// （含 WOW6432Node、DisplayIcon）→ `<安装根>/versions/<最新版本>/<name>-app.exe`
+/// → LOCALAPPDATA/Program Files 与各盘符常见目录。
 /// 命中且文件存在则写入缓存；缓存指向丢失文件则丢弃。
+/// 若命中项是 5.12.3+ 版本化布局里的 `-app.exe`，优先换成同安装根下的根启动器。
 #[cfg(target_os = "windows")]
 pub fn windows_workbuddy_exe_path(variant: WbVariant) -> Option<PathBuf> {
     if let Some(p) = windows_running_workbuddy_exe(variant) {
+        let p = prefer_windows_launcher_for(&p, variant);
         persist_workbuddy_exe(&p, variant);
         return Some(p);
     }
 
     if let Some(cached) = config::load_workbuddy_exe_cache(variant) {
         if is_existing_workbuddy_exe(&cached, variant) {
-            return Some(cached);
+            let preferred = prefer_windows_launcher_for(&cached, variant);
+            if preferred != cached {
+                persist_workbuddy_exe(&preferred, variant);
+            }
+            return Some(preferred);
         }
         config::clear_workbuddy_exe_cache(variant);
     }
 
     for p in windows_registry_exe_candidates(variant) {
         if is_existing_workbuddy_exe(&p, variant) {
+            let p = prefer_windows_launcher_for(&p, variant);
+            persist_workbuddy_exe(&p, variant);
+            return Some(p);
+        }
+    }
+
+    for p in windows_versioned_app_exe_candidates(variant) {
+        if is_existing_workbuddy_exe(&p, variant) {
+            let p = prefer_windows_launcher_for(&p, variant);
             persist_workbuddy_exe(&p, variant);
             return Some(p);
         }
@@ -675,6 +818,7 @@ pub fn windows_workbuddy_exe_path(variant: WbVariant) -> Option<PathBuf> {
     );
     for p in candidates {
         if is_existing_workbuddy_exe(&p, variant) {
+            let p = prefer_windows_launcher_for(&p, variant);
             persist_workbuddy_exe(&p, variant);
             return Some(p);
         }
@@ -686,8 +830,9 @@ pub fn windows_workbuddy_exe_path(variant: WbVariant) -> Option<PathBuf> {
 #[cfg(target_os = "windows")]
 pub fn windows_default_app_path(variant: WbVariant) -> PathBuf {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let dir = variant.windows_image_names()[0];
-    windows_path(&[&local, "Programs", dir, &format!("{dir}.exe")])
+    let dir = variant.windows_install_dir_names()[0];
+    let exe = variant.windows_launcher_exe_name();
+    windows_path(&[&local, "Programs", dir, &exe])
 }
 
 // ---------------------------------------------------------------------------
@@ -1413,8 +1558,36 @@ mod tests {
             WbVariant::Cn
         ));
         assert!(!is_workbuddy_image_name("MyWorkBuddy.exe", WbVariant::Cn));
+        // 5.12.3+/5.13 的版本化主进程名与启动器同属本档位；附属进程不得误命中。
+        assert!(is_workbuddy_image_name("WorkBuddy-app.exe", WbVariant::Cn));
+        assert!(is_workbuddy_image_name("workbuddy-app", WbVariant::Cn));
+        assert!(is_workbuddy_image_name(
+            "WorkBuddyAI-app.exe",
+            WbVariant::Ai
+        ));
+        assert!(is_workbuddy_image_name("workbuddyai-app", WbVariant::Ai));
+        assert!(!is_workbuddy_image_name(
+            "WorkBuddyUpdateService.exe",
+            WbVariant::Cn
+        ));
+        assert!(!is_workbuddy_image_name(
+            "WorkBuddyShareTarget.exe",
+            WbVariant::Cn
+        ));
+        assert!(!is_workbuddy_image_name(
+            "WorkBuddyAIUpdateService.exe",
+            WbVariant::Ai
+        ));
         assert!(is_workbuddy_exe_file_name(
             Path::new("WorkBuddy.exe"),
+            WbVariant::Cn
+        ));
+        assert!(is_workbuddy_exe_file_name(
+            Path::new(r"D:\Program Files (x86)\WorkBuddy\versions\5.13.1\WorkBuddy-app.exe"),
+            WbVariant::Cn
+        ));
+        assert!(!is_workbuddy_exe_file_name(
+            Path::new(r"D:\Program Files\WorkBuddyAI\versions\5.12.5\WorkBuddyAI-app.exe"),
             WbVariant::Cn
         ));
         assert!(is_workbuddy_exe_file_name(
@@ -1446,6 +1619,14 @@ mod tests {
             !is_workbuddy_image_name("WorkBuddyAI.exe", WbVariant::Cn),
             "国际版主程序不得命中国内版判定"
         );
+        assert!(
+            !is_workbuddy_image_name("WorkBuddyAI-app.exe", WbVariant::Cn),
+            "国际版版本化主进程不得命中国内版判定"
+        );
+        assert!(
+            !is_workbuddy_image_name("WorkBuddy-app.exe", WbVariant::Ai),
+            "国内版版本化主进程不得命中国际版判定"
+        );
         assert!(!is_workbuddy_image_name("workbuddyai", WbVariant::Cn));
 
         for variant in WbVariant::ALL {
@@ -1464,11 +1645,14 @@ mod tests {
 
         assert_eq!(
             windows_exe_names(WbVariant::Ai),
-            vec!["WorkBuddyAI.exe".to_string()]
+            vec![
+                "WorkBuddyAI.exe".to_string(),
+                "WorkBuddyAI-app.exe".to_string()
+            ]
         );
         assert_eq!(
             windows_exe_names(WbVariant::Cn),
-            vec!["WorkBuddy.exe".to_string()]
+            vec!["WorkBuddy.exe".to_string(), "WorkBuddy-app.exe".to_string()]
         );
     }
 
@@ -1478,6 +1662,9 @@ mod tests {
 1001|WorkBuddyAI|D:\\Users\\Zhou\\AppData\\Local\\Programs\\WorkBuddyAI\\WorkBuddyAI.exe
 1002|WorkBuddy|D:\\Users\\Zhou\\AppData\\Local\\Programs\\WorkBuddy\\WorkBuddy.exe
 1003|workbuddy-switch|C:\\apps\\workbuddy-switch.exe
+1004|WorkBuddyAI-app|D:\\Program Files\\WorkBuddyAI\\versions\\5.12.5\\WorkBuddyAI-app.exe
+1005|WorkBuddy-app|D:\\Program Files (x86)\\WorkBuddy\\versions\\5.13.1\\WorkBuddy-app.exe
+1006|WorkBuddyUpdateService|D:\\Program Files (x86)\\WorkBuddy\\WorkBuddyUpdateService.exe
 ";
         let rows = parse_windows_process_rows(stdout);
         let ai: Vec<u32> = filter_windows_workbuddy_rows(&rows, WbVariant::Ai)
@@ -1488,20 +1675,20 @@ mod tests {
             .iter()
             .map(|r| r.pid)
             .collect();
-        assert_eq!(ai, vec![1001]);
-        assert_eq!(cn, vec![1002]);
+        assert_eq!(ai, vec![1001, 1004]);
+        assert_eq!(cn, vec![1002, 1005]);
     }
 
     #[test]
     fn registry_probe_script_is_variant_scoped() {
         let ai = windows_registry_probe_script(WbVariant::Ai);
-        assert!(ai.contains("@('WorkBuddyAI.exe')"));
-        assert!(ai.contains("-notmatch 'WorkBuddyAI'"));
+        assert!(ai.contains("@('WorkBuddyAI.exe','WorkBuddyAI-app.exe')"));
+        assert!(ai.contains("-notmatch 'WorkBuddyAI|WorkBuddyAI-app'"));
         assert!(ai.contains("workbuddy-switch|wb-switch"), "自排除保留");
 
         let cn = windows_registry_probe_script(WbVariant::Cn);
-        assert!(cn.contains("@('WorkBuddy.exe')"));
-        assert!(cn.contains("-notmatch 'WorkBuddy'"));
+        assert!(cn.contains("@('WorkBuddy.exe','WorkBuddy-app.exe')"));
+        assert!(cn.contains("-notmatch 'WorkBuddy|WorkBuddy-app'"));
         assert!(!cn.contains("CodeBuddy.exe"));
     }
 
@@ -1550,6 +1737,58 @@ mod tests {
         assert!(
             cands.iter().any(|p| p.to_string_lossy() == local_default),
             "missing {local_default} in {cands:?}"
+        );
+        // 安装目录名不能被进程映像名污染（不存在 `Programs\WorkBuddy-app\` 这种目录）。
+        assert!(
+            cands
+                .iter()
+                .all(|p| !p.to_string_lossy().contains("Programs\\WorkBuddy-app\\")),
+            "安装目录误用了 -app 映像名: {cands:?}"
+        );
+    }
+
+    /// 5.12.3+ 版本化布局：`versions\<版本>\<name>-app.exe` 的启动回落应指向根启动器。
+    #[test]
+    fn versioned_app_exe_maps_back_to_root_launcher() {
+        assert_eq!(
+            windows_launcher_candidate_for(
+                r"D:\Program Files (x86)\WorkBuddy\versions\5.13.1\WorkBuddy-app.exe",
+                WbVariant::Cn
+            ),
+            Some(r"D:\Program Files (x86)\WorkBuddy\WorkBuddy.exe".to_string())
+        );
+        assert_eq!(
+            windows_launcher_candidate_for(
+                r"D:\Program Files\WorkBuddyAI\versions\5.12.5\WorkBuddyAI-app.exe",
+                WbVariant::Ai
+            ),
+            Some(r"D:\Program Files\WorkBuddyAI\WorkBuddyAI.exe".to_string())
+        );
+        // 跨档位 / 非版本化路径 / 非 -app 文件都不改写。
+        assert_eq!(
+            windows_launcher_candidate_for(
+                r"D:\Program Files\WorkBuddyAI\versions\5.12.5\WorkBuddyAI-app.exe",
+                WbVariant::Cn
+            ),
+            None
+        );
+        assert_eq!(
+            windows_launcher_candidate_for(
+                r"D:\Program Files (x86)\WorkBuddy\WorkBuddy.exe",
+                WbVariant::Cn
+            ),
+            None
+        );
+        assert_eq!(
+            windows_launcher_candidate_for(
+                r"D:\Program Files (x86)\WorkBuddy\versions\5.13.1\WorkBuddy.exe",
+                WbVariant::Cn
+            ),
+            None
+        );
+        assert_eq!(
+            windows_launcher_candidate_for("WorkBuddy-app.exe", WbVariant::Cn),
+            None
         );
     }
 

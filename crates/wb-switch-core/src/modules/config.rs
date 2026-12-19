@@ -68,6 +68,8 @@ pub fn home_dir() -> PathBuf {
 
 /// 客户端配置目录环境变量（与官方客户端 / Magpie 同口径）。
 pub const WORKBUDDY_CONFIG_DIR_ENV: &str = "WORKBUDDY_CONFIG_DIR";
+/// 国际版客户端的配置目录环境变量：两档位互不读对方的变量，避免写进另一档位的数据目录。
+pub const WORKBUDDY_AI_CONFIG_DIR_ENV: &str = "WORKBUDDY_AI_CONFIG_DIR";
 pub const CODEBUDDY_CONFIG_DIR_ENV: &str = "CODEBUDDY_CONFIG_DIR";
 
 /// 把配置目录环境变量的取值规范化为绝对路径：去首尾空白、展开 `~`，空值 / 相对路径

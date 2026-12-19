@@ -12,14 +12,14 @@ use crate::modules::account::{get_str, load_accounts, secret_value, upsert_accou
 use crate::modules::config::{
     atomic_write_with_default_mode, backup_dir, norm_ts, now_ms, utc_iso,
 };
-use crate::modules::variant::WbVariant;
+use crate::modules::variant::{auth_logout_marker_path, WbVariant};
 
 /// 与官方 App（proper-lockfile）争用认证文件的等待上限与陈旧阈值。
 const APP_LOCK_WAIT: Duration = Duration::from_secs(2);
 const APP_LOCK_STALE: Duration = Duration::from_secs(10);
 const APP_LOCK_POLL: Duration = Duration::from_millis(50);
 
-/// WorkBuddy 官方认证文件路径（按档位，与 cockpit 一致）。
+/// WorkBuddy 官方认证文件路径（按档位解析：5.13+ 已迁移时是新位置，否则是旧位置）。
 pub fn auth_file_path(variant: WbVariant) -> PathBuf {
     variant.auth_file_path()
 }
@@ -69,6 +69,25 @@ fn acquire_app_auth_lock(auth_path: &Path) -> Result<AppAuthLock, String> {
             Err(error) => return Err(format!("无法锁定 WorkBuddy 认证文件：{error}")),
         }
     }
+}
+
+/// 一次拿齐多个认证文件的 App 同款锁（5.13 前两处都写时会有两个目标）。
+///
+/// 路径去重后按字典序获取，避免不同调用以相反顺序加锁互相死等；任一目标获取失败时
+/// 已拿到的锁随 `Vec` 一同 Drop 释放。
+fn acquire_app_auth_locks(targets: &[PathBuf]) -> Result<Vec<AppAuthLock>, String> {
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for path in targets {
+        if !unique.contains(path) {
+            unique.push(path.clone());
+        }
+    }
+    unique.sort();
+    let mut locks = Vec::with_capacity(unique.len());
+    for path in &unique {
+        locks.push(acquire_app_auth_lock(path)?);
+    }
+    Ok(locks)
 }
 
 /// WorkBuddy 应用路径（按档位）。
@@ -145,7 +164,7 @@ pub fn credential_snapshot_at(path: &Path) -> Option<AuthCredentialSnapshot> {
             auth.get("lastRefreshTime")
                 .or_else(|| root.get("lastRefreshTime")),
         ),
-        logged_out: logout_marker_path(path).exists(),
+        logged_out: auth_logout_marker_path(path).exists(),
     })
 }
 
@@ -411,11 +430,22 @@ pub fn build_auth_obj(acc: &Value) -> Value {
     Value::Object(obj)
 }
 
-/// 把账号写入官方认证文件（App 同款目录锁 + 原子写 + 写后校验）。对照 server.py `write_account_to_auth_file`。
+/// 把账号写入官方认证文件（App 同款目录锁 + 原子写 + 写后校验）。
+///
+/// 写入目标由 [`WbVariant::auth_file_write_targets`] 决定：5.13+ 已迁移时只写新位置；
+/// 只有旧位置有状态时只写旧位置；两处都没有时新旧两份都写。对照 server.py
+/// `write_account_to_auth_file`。
 pub fn write_account_to_auth_file(acc: &Value, variant: WbVariant) -> Result<(), String> {
-    let path = auth_file_path(variant);
-    let _lock = acquire_app_auth_lock(&path)?;
-    write_account_to_auth_file_locked(acc, &path)
+    write_account_to_auth_file_targets(acc, &variant.auth_file_write_targets())
+}
+
+/// 按给定目标集合写入（一次持锁写完所有目标；任一目标失败即返回错误，不报成功）。
+fn write_account_to_auth_file_targets(acc: &Value, targets: &[PathBuf]) -> Result<(), String> {
+    let _locks = acquire_app_auth_locks(targets)?;
+    for path in targets {
+        write_account_to_auth_file_locked(acc, path)?;
+    }
+    Ok(())
 }
 
 /// 切换专用：拿锁后先把当前 App 登录态（明文 / 加密信封）收进账号库，再写入目标账号。
@@ -425,17 +455,22 @@ pub fn write_account_to_auth_file_for_switch(
     acc: &Value,
     variant: WbVariant,
 ) -> Result<Value, String> {
-    let path = auth_file_path(variant);
-    let _lock = acquire_app_auth_lock(&path)?;
+    let targets = variant.auth_file_write_targets();
+    let _locks = acquire_app_auth_locks(&targets)?;
     let mut target = acc.clone();
-    if let Some(updated) = capture_credentials_at(&path, variant) {
+    // 当前客户端实际在读的那一份（5.13 迁移后是新位置）；锁已拿齐，读到的代次不会
+    // 在「捕获 → 写入」之间被刷新流程改写。
+    let active = auth_file_path(variant);
+    if let Some(updated) = capture_credentials_at(&active, variant) {
         let same_uid = get_str(&target, "uid").is_some()
             && get_str(&target, "uid") == get_str(&updated, "uid");
         if same_uid && variant_of(&updated) == variant {
             target = updated;
         }
     }
-    write_account_to_auth_file_locked(&target, &path)?;
+    for path in &targets {
+        write_account_to_auth_file_locked(&target, path)?;
+    }
     Ok(target)
 }
 
@@ -479,7 +514,13 @@ fn write_account_to_auth_file_locked(acc: &Value, path: &Path) -> Result<(), Str
         .or_else(|| existing.get("accounts").cloned())
         .filter(|v| v.is_array())
         .unwrap_or_else(|| json!([]));
-    let account_obj = build_account_obj(acc);
+    let mut account_obj = build_account_obj(acc);
+    // 目标账号就是本次要登录的那一个，`lastLogin` 必须为 true。`build_account_obj` 只做
+    // setdefault：账号库里 `profile_raw` 带着 `lastLogin: false`（导入时它不是当前账号）
+    // 时不会被纠正，客户端按 `lastLogin=true` 找不到当前账号，会停在旧账号。
+    if let Some(map) = account_obj.as_object_mut() {
+        map.insert("lastLogin".to_string(), json!(true));
+    }
     let auth_obj = build_auth_obj(acc);
 
     // 把目标账号并入 allAccounts（去重：按 uid 或 id）
@@ -498,6 +539,13 @@ fn write_account_to_auth_file_locked(acc: &Value, path: &Path) -> Result<(), Str
             .unwrap_or("");
         primary != target_uid
     });
+    // 其余条目一律置 false：客户端按 accounts[] 里 `lastLogin=true` 的条目选当前账号，
+    // 旧账号留着 true 会出现「写回成功、客户端仍是旧账号」（5.13 实测口径）。
+    for entry in all.iter_mut() {
+        if let Some(map) = entry.as_object_mut() {
+            map.insert("lastLogin".to_string(), json!(false));
+        }
+    }
     all.push(account_obj.clone());
 
     let session = json!({
@@ -544,7 +592,7 @@ fn write_account_to_auth_file_locked(acc: &Value, path: &Path) -> Result<(), Str
 
     // WorkBuddy 优先读取退出标记：即使认证文件已有凭据，标记仍存在时也视为未登录。
     // 必须在写入及校验成功后清理；失败时保留退出状态，并阻止调用方报告切换成功。
-    let marker = logout_marker_path(path);
+    let marker = auth_logout_marker_path(path);
     match std::fs::remove_file(&marker) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -566,13 +614,6 @@ fn looks_whole_file_encrypted(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(16)];
     let text = String::from_utf8_lossy(head);
     text.trim_start().starts_with("WBENC")
-}
-
-/// 官方退出标记是在完整认证文件名后追加后缀，不能替换 `.info` 扩展名。
-fn logout_marker_path(auth_path: &Path) -> PathBuf {
-    let mut marker = auth_path.as_os_str().to_os_string();
-    marker.push(".logged-out");
-    PathBuf::from(marker)
 }
 
 fn setdefault(map: &mut Map<String, Value>, key: &str, value: Value) {
@@ -887,21 +928,37 @@ mod tests {
 
     #[test]
     fn auth_file_path_is_expected_location() {
-        let p = auth_file_path(WbVariant::Cn);
-        let s = p.to_string_lossy();
+        // 运行期解析依赖磁盘上是否已迁移（5.13+ 新位置 vs 旧位置），这里只断言与磁盘
+        // 状态无关的文件名部分；新旧位置的选择规则由 variant 模块的用例覆盖。
+        let cn = auth_file_path(WbVariant::Cn);
         assert!(
-            s.contains("CodeBuddyExtension"),
-            "路径应包含 CodeBuddyExtension: {s}"
+            cn.to_string_lossy().ends_with("workbuddy-desktop.info"),
+            "国内版文件名应为 workbuddy-desktop.info: {cn:?}"
         );
-        assert!(
-            s.ends_with("workbuddy-desktop.info"),
-            "文件名应为 workbuddy-desktop.info: {s}"
-        );
-
-        // 国际版：同目录、不同文件
         let ai = auth_file_path(WbVariant::Ai);
-        assert_eq!(ai.parent(), p.parent());
-        assert!(ai.to_string_lossy().ends_with("workbuddy-desktop-ai.info"));
+        assert!(
+            ai.to_string_lossy().ends_with("workbuddy-desktop-ai.info"),
+            "国际版文件名应为 workbuddy-desktop-ai.info: {ai:?}"
+        );
+        assert_ne!(cn, ai, "两档位不能是同一个认证文件");
+
+        // 5.13 新位置始终落在 <数据根>/auth 下。
+        assert_eq!(
+            WbVariant::Cn
+                .auth_file_path_modern()
+                .parent()
+                .unwrap()
+                .file_name(),
+            Some(std::ffi::OsStr::new("auth"))
+        );
+        assert!(WbVariant::Cn
+            .auth_file_path_modern()
+            .to_string_lossy()
+            .ends_with("workbuddy-desktop.info"));
+        assert!(WbVariant::Ai
+            .auth_file_path_modern()
+            .to_string_lossy()
+            .ends_with("workbuddy-desktop-ai.info"));
     }
 
     #[test]
@@ -1106,5 +1163,174 @@ mod tests {
             .unwrap()
             .join(".workbuddy-desktop-ai.info.workbuddy.lock")
             .exists());
+    }
+
+    /// 切换写回必须归一 `lastLogin`：目标账号置 true，其余条目一律 false。
+    /// 客户端按 `allAccounts` / `accounts` 里 `lastLogin=true` 的条目选当前账号；
+    /// `profile_raw` 带着导入时的 `lastLogin: false` 时只靠 setdefault 不会纠正。
+    #[test]
+    fn auth_write_normalizes_last_login_flags_in_both_account_lists() {
+        let dir = TempAuthDir::new();
+        let path = dir.auth_path(WbVariant::Cn);
+        std::fs::write(
+            &path,
+            json!({
+                "account": {"uid": "uid-old", "lastLogin": true},
+                "allAccounts": [
+                    {"uid": "uid-old", "lastLogin": true},
+                    {"uid": "uid-other", "lastLogin": true}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let account = json!({
+            "uid": "uid-target",
+            "nickname": "目标账号",
+            "access_token": "at-target",
+            "profile_raw": {"uid": "uid-target", "lastLogin": false}
+        });
+
+        write_account_to_auth_file_at(&account, &path).unwrap();
+
+        let written = read_auth_file_at(&path).unwrap();
+        assert_eq!(
+            written["account"]["lastLogin"],
+            json!(true),
+            "顶层 account 必须是当前登录账号"
+        );
+        for key in ["allAccounts", "accounts"] {
+            let entries = written[key].as_array().expect("账号列表应是数组");
+            assert_eq!(entries.len(), 3, "{key}: {entries:?}");
+            for entry in entries {
+                let uid = entry["uid"].as_str().unwrap();
+                assert_eq!(
+                    entry["lastLogin"],
+                    json!(uid == "uid-target"),
+                    "{key}: {entry}"
+                );
+            }
+            assert_eq!(
+                entries.last().unwrap()["uid"],
+                "uid-target",
+                "目标账号应并入列表且为唯一 lastLogin=true"
+            );
+        }
+    }
+
+    /// 5.13 迁移后的写入目标：只写新位置，旧位置逐字节不变；两处都无状态时两份都写。
+    #[test]
+    fn write_targets_follow_workbuddy_5_13_migration() {
+        let root = std::env::temp_dir().join(format!(
+            "wb-switch-auth-targets-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let modern = root
+            .join(".workbuddy")
+            .join("auth")
+            .join("workbuddy-desktop.info");
+        let legacy = root
+            .join("CodeBuddyExtension")
+            .join("Data")
+            .join("Public")
+            .join("auth")
+            .join("workbuddy-desktop.info");
+        std::fs::create_dir_all(modern.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+
+        // 场景一：5.13 已迁移（新位置有登录文件 + 迁移标记 + 退出标记），旧位置是冻结的旧文件。
+        std::fs::write(
+            &modern,
+            json!({
+                "account": {"uid": "uid-old", "lastLogin": true},
+                "allAccounts": [{"uid": "uid-old", "lastLogin": true}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            crate::modules::variant::auth_migrated_marker_path(&modern),
+            "{\"version\":1,\"result\":\"copied\"}",
+        )
+        .unwrap();
+        let modern_logout = crate::modules::variant::auth_logout_marker_path(&modern);
+        std::fs::write(&modern_logout, "logged-out").unwrap();
+        let legacy_bytes = b"legacy-frozen-bytes".to_vec();
+        std::fs::write(&legacy, &legacy_bytes).unwrap();
+        let legacy_logout = crate::modules::variant::auth_logout_marker_path(&legacy);
+        std::fs::write(&legacy_logout, "legacy-logout").unwrap();
+
+        let targets = crate::modules::variant::auth_file_write_targets_for(&modern, &legacy);
+        assert_eq!(targets, vec![modern.clone()], "已迁移时只写新位置");
+        write_account_to_auth_file_targets(
+            &json!({"uid": "uid-target", "access_token": "at-target"}),
+            &targets,
+        )
+        .unwrap();
+
+        let written = read_auth_file_at(&modern).unwrap();
+        assert_eq!(written["account"]["uid"], "uid-target");
+        assert_eq!(written["account"]["lastLogin"], json!(true));
+        assert!(!modern_logout.exists(), "新位置的退出标记必须被清理");
+        assert_eq!(
+            std::fs::read(&legacy).unwrap(),
+            legacy_bytes,
+            "旧位置已不被 5.13 读取，必须逐字节保持原样"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&legacy_logout).unwrap(),
+            "legacy-logout",
+            "旧位置的退出标记不得被误删"
+        );
+        assert!(
+            crate::modules::variant::auth_migrated_marker_path(&modern).exists(),
+            "迁移标记不是凭据，写入不应删除"
+        );
+        for path in [&modern, &legacy] {
+            let lock = path.parent().unwrap().join(format!(
+                ".{}.workbuddy.lock",
+                path.file_name().unwrap().to_string_lossy()
+            ));
+            assert!(!lock.exists(), "写入后锁目录必须释放: {lock:?}");
+        }
+
+        // 场景二：两处都没有任何状态（首次登录 / 全新安装）→ 新旧两份都写。
+        let _ = std::fs::remove_file(&modern);
+        let _ = std::fs::remove_file(&legacy);
+        let _ = std::fs::remove_file(&legacy_logout);
+        let _ = std::fs::remove_file(crate::modules::variant::auth_migrated_marker_path(&modern));
+        let targets = crate::modules::variant::auth_file_write_targets_for(&modern, &legacy);
+        assert_eq!(targets, vec![modern.clone(), legacy.clone()]);
+        write_account_to_auth_file_targets(
+            &json!({"uid": "uid-fresh", "access_token": "at-fresh"}),
+            &targets,
+        )
+        .unwrap();
+        for path in [&modern, &legacy] {
+            let written = read_auth_file_at(path).expect("两份目标都应写入");
+            assert_eq!(written["account"]["uid"], "uid-fresh");
+            assert_eq!(written["account"]["lastLogin"], json!(true));
+        }
+
+        // 场景三：只有旧位置有登录文件（5.12 客户端）→ 只写旧位置，不凭空建新目录文件。
+        let _ = std::fs::remove_file(&modern);
+        std::fs::write(&legacy, b"{}").unwrap();
+        let targets = crate::modules::variant::auth_file_write_targets_for(&modern, &legacy);
+        assert_eq!(targets, vec![legacy.clone()]);
+        write_account_to_auth_file_targets(
+            &json!({"uid": "uid-legacy", "access_token": "at-legacy"}),
+            &targets,
+        )
+        .unwrap();
+        assert_eq!(
+            read_auth_file_at(&legacy).unwrap()["account"]["uid"],
+            "uid-legacy"
+        );
+        assert!(
+            !modern.exists(),
+            "5.12 客户端不应被凭空创建的新位置文件遮住"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
