@@ -97,13 +97,92 @@ fn refresh_url(account: &Value) -> String {
 ///
 /// `X-Auth-Refresh-Source: plugin` 必须保留：两个档位的官方客户端刷新时都发送该头，
 /// 缺失时网关会把这次刷新判定成另一个 client 来源，国际版实测返回
-/// `invalid_grant: Invalid refresh token`（code 12153）。抽成纯函数是为了让单测
-/// 能把这个头固定住，避免将来被顺手删掉。
+/// `invalid_grant: Invalid refresh token`（code 12153）。UA 走客户端自身的
+/// `WorkBuddy/<app>`（插件 `call()`）。抽成纯函数是为了让单测能把这些头固定住，
+/// 避免将来被顺手删掉。
 fn refresh_headers(account: &Value, refresh_token: &str) -> HashMap<String, String> {
+    let variant = variant_of(account);
     let mut headers = build_auth_headers(account);
+    headers.insert("User-Agent".to_string(), variant.client_user_agent());
     headers.insert("X-Refresh-Token".to_string(), refresh_token.to_string());
     headers.insert("X-Auth-Refresh-Source".to_string(), "plugin".to_string());
     headers
+}
+
+/// 解析 JWT 载荷里的 `exp`（秒）并换算成毫秒；非 JWT / 读不出 `exp` 返回 None。
+pub(crate) fn jwt_exp_ms(token: &str) -> Option<i64> {
+    use base64::Engine;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
+        .ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let exp = value.get("exp")?.as_f64()?;
+    (exp > 0.0).then(|| (exp * 1000.0).round() as i64)
+}
+
+/// 续期响应如何更新 `refreshExpiresAt`（对齐 Magpie `merge` 的到期时间规则）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshExpiryUpdate {
+    /// 写入给定毫秒时间戳。
+    Set(i64),
+    /// 新 refresh token 的到期时间未知：移除字段，绝不沿用旧 token 的到期时间。
+    Clear,
+    /// 响应既没给到期时间也没返回新 refresh token：保持账号库里原值不变。
+    Keep,
+}
+
+/// 响应显式给了 `refreshExpiresAt` / `refreshExpiresIn` 就用它；否则若返回了 refresh
+/// token，从该 token 自身的 JWT `exp` 声明取；读不出则视为未知（绝不保留旧值）。
+/// 只有响应没返回 refresh token 且没给时间时，才沿用原值。
+fn refresh_expiry_update(data: &Value, returned_refresh: Option<&str>) -> RefreshExpiryUpdate {
+    if let Some(ms) = norm_ts(
+        data.get("refreshExpiresAt")
+            .or_else(|| data.get("refresh_expires_at")),
+    )
+    .filter(|ms| *ms > 0)
+    {
+        return RefreshExpiryUpdate::Set(ms);
+    }
+    if let Some(secs) = data
+        .get("refreshExpiresIn")
+        .or_else(|| data.get("refresh_expires_in"))
+        .and_then(Value::as_i64)
+        .filter(|secs| *secs > 0)
+    {
+        return RefreshExpiryUpdate::Set(now_ms() + secs * 1000);
+    }
+    match returned_refresh {
+        Some(token) => match jwt_exp_ms(token) {
+            Some(ms) => RefreshExpiryUpdate::Set(ms),
+            None => RefreshExpiryUpdate::Clear,
+        },
+        None => RefreshExpiryUpdate::Keep,
+    }
+}
+
+/// 把续期响应里的 refresh token 与到期时间写进账号记录。
+fn apply_refresh_token_fields(account: &mut Value, data: &Value) {
+    let returned_refresh = data
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .or_else(|| data.get("refresh_token").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string);
+    if let Some(token) = returned_refresh.as_deref() {
+        account["refresh_token"] = json!(token);
+    }
+    match refresh_expiry_update(data, returned_refresh.as_deref()) {
+        RefreshExpiryUpdate::Set(ms) => account["refreshExpiresAt"] = json!(ms),
+        RefreshExpiryUpdate::Clear => {
+            if let Some(map) = account.as_object_mut() {
+                map.remove("refreshExpiresAt");
+            }
+        }
+        RefreshExpiryUpdate::Keep => {}
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -459,13 +538,7 @@ pub async fn refresh_account_token_with_outcome(account: Value) -> (Value, Refre
     };
 
     current["access_token"] = json!(new_at);
-    if let Some(new_rt) = data
-        .get("refreshToken")
-        .and_then(|v| v.as_str())
-        .or_else(|| data.get("refresh_token").and_then(|v| v.as_str()))
-    {
-        current["refresh_token"] = json!(new_rt);
-    }
+    apply_refresh_token_fields(&mut current, &data);
     // 官方接口只返回相对 expiresIn（秒），需换算为绝对时间戳
     let new_exp = norm_ts(data.get("expiresAt").or_else(|| data.get("expires_at")));
     let new_exp = match new_exp {
@@ -477,28 +550,6 @@ pub async fn refresh_account_token_with_outcome(account: Value) -> (Value, Refre
     };
     if let Some(v) = new_exp {
         current["expiresAt"] = json!(v);
-    }
-    let fallback_rt_exp = norm_ts(
-        current
-            .get("auth_raw")
-            .and_then(|a| a.get("refreshExpiresAt")),
-    );
-    let mut new_rt_exp = norm_ts(
-        data.get("refreshExpiresAt")
-            .or_else(|| data.get("refresh_expires_at")),
-    );
-    if new_rt_exp.is_none() {
-        new_rt_exp = fallback_rt_exp;
-    }
-    let new_rt_exp = match new_rt_exp {
-        Some(v) => Some(v),
-        None => data
-            .get("refreshExpiresIn")
-            .and_then(|v| v.as_i64())
-            .map(|e| now_ms() + e * 1000),
-    };
-    if let Some(v) = new_rt_exp {
-        current["refreshExpiresAt"] = json!(v);
     }
     current["refreshedAt"] = json!(now_ms());
     // 账号库这一代重新成为唯一真源：客户端信封代的留档作废（新 token 会写回认证文件）。
@@ -700,6 +751,12 @@ mod tests {
                 headers.get("X-Auth-Refresh-Source").map(String::as_str),
                 Some("plugin"),
                 "刷新请求头缺少 X-Auth-Refresh-Source: plugin（{account}）"
+            );
+            // 刷新请求的 UA 是客户端自身的 `WorkBuddy/<app>`（插件 `call()`）。
+            assert_eq!(
+                headers.get("User-Agent").map(String::as_str),
+                Some(variant_of(&account).client_user_agent().as_str()),
+                "刷新请求头 UA 应随档位（{account}）"
             );
             // 刷新会话头不能被这次改动挤掉。
             assert_eq!(
@@ -906,5 +963,69 @@ mod tests {
         let weird = refresh_lock_path(Some("../../etc/passwd"));
         let name = weird.file_name().unwrap().to_string_lossy().to_string();
         assert!(!name.contains('/') && !name.contains('\\'), "{name}");
+    }
+
+    fn jwt_with_exp(exp: i64) -> String {
+        use base64::Engine;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::json!({"exp": exp}).to_string());
+        format!("{header}.{payload}.sig")
+    }
+
+    #[test]
+    fn jwt_exp_reads_payload_and_rejects_non_jwt() {
+        let token = jwt_with_exp(1_900_000_000);
+        assert_eq!(jwt_exp_ms(&token), Some(1_900_000_000_000));
+        assert_eq!(jwt_exp_ms("opaque-refresh-token"), None);
+        assert_eq!(jwt_exp_ms("abc.def.ghi"), None);
+        assert_eq!(jwt_exp_ms(""), None);
+    }
+
+    /// 对齐插件 `merge`：响应给了到期时间就用；否则新 refresh token 从自身 JWT exp 取，
+    /// 读不出则移除字段（未知），绝不沿用上一枚 refresh token 的到期时间。
+    #[test]
+    fn refresh_expiry_never_keeps_the_previous_tokens_end() {
+        let new_rt = jwt_with_exp(1_900_000_000);
+        let before = now_ms();
+        let mut account = json!({
+            "refresh_token": "old-rt",
+            "refreshExpiresAt": 111_000i64,
+        });
+
+        // 1) 绝对到期时间优先。
+        apply_refresh_token_fields(
+            &mut account,
+            &json!({"refreshToken": new_rt, "refreshExpiresAt": 1_700_000_000_000i64}),
+        );
+        assert_eq!(account["refresh_token"], new_rt);
+        assert_eq!(account["refreshExpiresAt"], 1_700_000_000_000i64);
+
+        // 2) 相对秒数换算。
+        apply_refresh_token_fields(&mut account, &json!({"refreshExpiresIn": 3600}));
+        let exp = account["refreshExpiresAt"].as_i64().unwrap();
+        assert!(exp >= before + 3_600_000 && exp <= now_ms() + 3_600_000);
+
+        // 3) 没给到期时间但返回 JWT refresh token：取自身 exp。
+        apply_refresh_token_fields(
+            &mut account,
+            &json!({"refreshToken": jwt_with_exp(1_800_000_000)}),
+        );
+        assert_eq!(account["refreshExpiresAt"], 1_800_000_000_000i64);
+
+        // 4) 没给到期时间且新 refresh token 不透明：移除旧值（视为未知）。
+        apply_refresh_token_fields(&mut account, &json!({"refreshToken": "opaque-new"}));
+        assert_eq!(account["refresh_token"], "opaque-new");
+        assert!(
+            account.get("refreshExpiresAt").is_none(),
+            "不能用旧 refresh token 的到期时间冒充新 token 的: {account}"
+        );
+
+        // 5) 响应没返回 refresh token 也没给时间：保持原值不变。
+        let mut same = json!({"refresh_token": "rt", "refreshExpiresAt": 222_000i64});
+        apply_refresh_token_fields(&mut same, &json!({"accessToken": "at"}));
+        assert_eq!(same["refresh_token"], "rt");
+        assert_eq!(same["refreshExpiresAt"], 222_000);
     }
 }

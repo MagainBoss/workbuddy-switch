@@ -7,7 +7,10 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use crate::modules::account;
-use crate::modules::config::{http_request, norm_ts, now_ms, now_secs, OAUTH_TIMEOUT_SECONDS};
+use crate::modules::config::{
+    http_request, norm_ts, now_ms, now_secs, response_code, OAUTH_TIMEOUT_SECONDS,
+};
+use crate::modules::refresh::jwt_exp_ms;
 use crate::modules::variant::WbVariant;
 
 struct OAuthInfo {
@@ -55,11 +58,93 @@ fn oauth_account_url(variant: WbVariant, state: &str) -> String {
     )
 }
 
+/// 在登录页 URL 上写 `version` 与 `loginSessionId` 查询参数（对齐 Magpie 插件 `browserSignIn`）。
+///
+/// - `version`：桌面端打开登录页时带自己的版本号；国内版登录页在版本 < 5.8.0 时隐藏
+///   「企业微信」登录入口；
+/// - `loginSessionId`：同一浏览器并发多次登录互不覆盖。
+///
+/// 已有同名参数会被替换，其它查询参数与 fragment 原样保留。
+fn oauth_login_url(auth_url: &str, variant: WbVariant, login_session_id: &str) -> String {
+    let (base, fragment) = match auth_url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (auth_url, None),
+    };
+    let (path, query) = match base.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (base, ""),
+    };
+    let mut pairs: Vec<String> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            let key = pair.split_once('=').map(|(key, _)| key).unwrap_or(pair);
+            key != "version" && key != "loginSessionId"
+        })
+        .map(str::to_string)
+        .collect();
+    pairs.push(format!("version={}", variant.client_app_version()));
+    pairs.push(format!("loginSessionId={login_session_id}"));
+    let mut out = format!("{path}?{}", pairs.join("&"));
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// 申请 state 的请求头（插件 `call()` + `browserSignIn` 的 `X-No-*` 声明）。
+fn oauth_state_headers(variant: WbVariant) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    headers.insert("Accept".to_string(), "application/json".to_string());
+    headers.insert("Content-Type".to_string(), "application/json".to_string());
+    headers.insert("User-Agent".to_string(), variant.client_user_agent());
+    for name in [
+        "X-No-Authorization",
+        "X-No-User-Id",
+        "X-No-Enterprise-Id",
+        "X-No-Department-Info",
+    ] {
+        headers.insert(name.to_string(), "true".to_string());
+    }
+    headers
+}
+
+/// 轮询 token 的请求头（插件 `poll()` 只带 `call()` 的 UA 与 Accept）。
+fn oauth_poll_headers(variant: WbVariant) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    headers.insert("Accept".to_string(), "application/json".to_string());
+    headers.insert("User-Agent".to_string(), variant.client_user_agent());
+    headers
+}
+
+/// 拉取登录账号信息的请求头（带 Authorization 时不再发 `X-No-Authorization`）。
+fn oauth_account_headers(
+    variant: WbVariant,
+    access_token: &str,
+    domain: &str,
+) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    headers.insert("Accept".to_string(), "application/json".to_string());
+    headers.insert("User-Agent".to_string(), variant.client_user_agent());
+    headers.insert(
+        "Authorization".to_string(),
+        format!("Bearer {access_token}"),
+    );
+    headers.insert("X-No-User-Id".to_string(), "true".to_string());
+    headers.insert("X-No-Enterprise-Id".to_string(), "true".to_string());
+    if !domain.is_empty() {
+        headers.insert("X-Domain".to_string(), domain.to_string());
+    }
+    headers
+}
+
 /// 发起登录：向官方申请 state，返回 loginId / verificationUri / expiresIn。
 pub async fn oauth_start(variant: WbVariant) -> Result<Value, String> {
     let login_id = format!("wb_{}", uuid::Uuid::new_v4().simple());
     let url = oauth_state_url(variant);
-    let resp = http_request(&url, "POST", Some(json!({})), None).await;
+    let headers = oauth_state_headers(variant);
+    let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
     let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
     let state = data
         .get("state")
@@ -74,13 +159,15 @@ pub async fn oauth_start(variant: WbVariant) -> Result<Value, String> {
             .collect::<String>();
         return Err(format!("auth/state 响应缺少 state: {snippet}"));
     }
-    let auth_url = data
+    let raw_auth_url = data
         .get("authUrl")
         .and_then(|v| v.as_str())
         .or_else(|| data.get("auth_url").and_then(|v| v.as_str()))
         .or_else(|| data.get("url").and_then(|v| v.as_str()))
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("{}/login?state={state}", variant.api_endpoint()));
+    let login_session_id = uuid::Uuid::new_v4().simple().to_string();
+    let auth_url = oauth_login_url(&raw_auth_url, variant, &login_session_id);
 
     let mut map = oauth_states().lock().unwrap();
     map.insert(
@@ -151,7 +238,8 @@ pub async fn oauth_poll(login_id: &str) -> Value {
     };
 
     let url = oauth_token_url(variant, &state);
-    let resp = http_request(&url, "GET", None, None).await;
+    let poll_headers = oauth_poll_headers(variant);
+    let resp = http_request(&url, "GET", None, Some(&poll_headers)).await;
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 && code != 200 {
         return json!({"done": false});
@@ -174,15 +262,13 @@ pub async fn oauth_poll(login_id: &str) -> Value {
 
     // 拉取账号信息
     let account_url = oauth_account_url(variant, &state);
-    let mut headers = HashMap::new();
-    headers.insert(
-        "Authorization".to_string(),
-        format!("Bearer {access_token}"),
-    );
-    if !domain.is_empty() {
-        headers.insert("X-Domain".to_string(), domain.to_string());
-    }
+    let headers = oauth_account_headers(variant, &access_token, domain);
     let acc_resp = http_request(&account_url, "GET", None, Some(&headers)).await;
+    // 12151：账号信息尚未就绪（插件 `poll` 对 `/login/account` 的「还没好」码），
+    // 继续由前端轮询，不能在这个状态下把空 uid 的账号入库。
+    if response_code(&acc_resp) == Some(12151) {
+        return json!({"done": false});
+    }
     let acc_data = acc_resp.get("data").cloned().unwrap_or_else(|| json!({}));
 
     let profile_domain = acc_data
@@ -211,6 +297,11 @@ pub async fn oauth_poll(login_id: &str) -> Value {
             .and_then(|v| v.as_i64())
             .map(|e| now_ms() + e * 1000),
     };
+    let refresh_token = data
+        .get("refreshToken")
+        .and_then(|v| v.as_str())
+        .or_else(|| data.get("refresh_token").and_then(|v| v.as_str()))
+        .map(|s| s.to_string());
     let refresh_expires_at = norm_ts(
         data.get("refreshExpiresAt")
             .or_else(|| data.get("refresh_expires_at")),
@@ -220,7 +311,10 @@ pub async fn oauth_poll(login_id: &str) -> Value {
         None => data
             .get("refreshExpiresIn")
             .and_then(|v| v.as_i64())
-            .map(|e| now_ms() + e * 1000),
+            .filter(|secs| *secs > 0)
+            .map(|e| now_ms() + e * 1000)
+            // 响应没给 refresh token 到期时间时从 token 自身 JWT exp 取（插件 merge 规则）。
+            .or_else(|| refresh_token.as_deref().and_then(jwt_exp_ms)),
     };
 
     let account = json!({
@@ -231,9 +325,7 @@ pub async fn oauth_poll(login_id: &str) -> Value {
         "enterpriseName": acc_data.get("enterpriseName"),
         "enterpriseId": acc_data.get("enterpriseId"),
         "access_token": access_token,
-        "refresh_token": data.get("refreshToken").and_then(|v| v.as_str())
-            .or_else(|| data.get("refresh_token").and_then(|v| v.as_str()))
-            .map(|s| s.to_string()),
+        "refresh_token": refresh_token,
         "token_type": data.get("tokenType").and_then(|v| v.as_str())
             .or_else(|| data.get("token_type").and_then(|v| v.as_str()))
             .unwrap_or("Bearer")
@@ -382,5 +474,94 @@ mod tests {
         assert!(domain_mismatch_error(WbVariant::Cn, "www.codebuddy.cn").is_none());
         assert!(domain_mismatch_error(WbVariant::Cn, "www.workbuddy.cn").is_none());
         assert!(domain_mismatch_error(WbVariant::Cn, "").is_none());
+    }
+
+    /// 登录页 URL 带桌面端版本号（企微入口按 >= 5.8.0 显示）与独立 loginSessionId，
+    /// 替换已有同名参数并保留其它参数 / fragment。
+    #[test]
+    fn oauth_login_url_carries_app_version_and_login_session() {
+        assert_eq!(
+            oauth_login_url(
+                "https://www.codebuddy.cn/login?platform=workbuddy&state=st-1&version=2.0.0",
+                WbVariant::Cn,
+                "abc123",
+            ),
+            "https://www.codebuddy.cn/login?platform=workbuddy&state=st-1&version=5.13.2&loginSessionId=abc123"
+        );
+        assert_eq!(
+            oauth_login_url("https://www.workbuddy.ai/login", WbVariant::Ai, "sess"),
+            "https://www.workbuddy.ai/login?version=5.12.5&loginSessionId=sess"
+        );
+        assert_eq!(
+            oauth_login_url(
+                "https://www.workbuddy.ai/login?state=a#/bind",
+                WbVariant::Ai,
+                "s"
+            ),
+            "https://www.workbuddy.ai/login?state=a&version=5.12.5&loginSessionId=s#/bind"
+        );
+        let cleaned = oauth_login_url(
+            "https://x.test/login?loginSessionId=old&state=a&version=1",
+            WbVariant::Cn,
+            "new",
+        );
+        assert_eq!(cleaned.matches("loginSessionId=").count(), 1);
+        assert_eq!(cleaned.matches("version=").count(), 1);
+        assert_eq!(
+            cleaned,
+            "https://x.test/login?state=a&version=5.13.2&loginSessionId=new"
+        );
+    }
+
+    /// 账号域请求头对齐插件：`WorkBuddy/<app>` UA；state 带全部 `X-No-*`；带
+    /// Authorization 的账号信息请求不再发 `X-No-Authorization`。
+    #[test]
+    fn oauth_request_headers_follow_workbuddy_plugin() {
+        for (variant, app_ua) in [
+            (WbVariant::Cn, "WorkBuddy/5.13.2"),
+            (WbVariant::Ai, "WorkBuddy/5.12.5"),
+        ] {
+            let state = oauth_state_headers(variant);
+            assert_eq!(state.get("User-Agent").map(String::as_str), Some(app_ua));
+            for name in [
+                "X-No-Authorization",
+                "X-No-User-Id",
+                "X-No-Enterprise-Id",
+                "X-No-Department-Info",
+            ] {
+                assert_eq!(
+                    state.get(name).map(String::as_str),
+                    Some("true"),
+                    "state 缺少 {name}"
+                );
+            }
+
+            let poll = oauth_poll_headers(variant);
+            assert_eq!(poll.get("User-Agent").map(String::as_str), Some(app_ua));
+            assert!(!poll.contains_key("X-No-Authorization"));
+
+            let account = oauth_account_headers(variant, "at-1", "www.workbuddy.ai");
+            assert_eq!(account.get("User-Agent").map(String::as_str), Some(app_ua));
+            assert_eq!(
+                account.get("Authorization").map(String::as_str),
+                Some("Bearer at-1")
+            );
+            assert_eq!(
+                account.get("X-No-User-Id").map(String::as_str),
+                Some("true")
+            );
+            assert_eq!(
+                account.get("X-No-Enterprise-Id").map(String::as_str),
+                Some("true")
+            );
+            assert_eq!(
+                account.get("X-Domain").map(String::as_str),
+                Some("www.workbuddy.ai")
+            );
+            assert!(
+                !account.contains_key("X-No-Authorization"),
+                "带 Authorization 的请求不能再发 X-No-Authorization"
+            );
+        }
     }
 }

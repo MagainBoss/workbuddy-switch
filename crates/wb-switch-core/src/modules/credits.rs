@@ -419,6 +419,11 @@ fn resource_auth_headers(
         "Accept".to_string(),
         "application/json, text/plain, */*".to_string(),
     );
+    // 计费读请求带档位语言（对齐 Magpie `meterAsked`）：国内 zh、国际 en。
+    headers.insert(
+        "Accept-Language".to_string(),
+        variant_of(account).billing_language().to_string(),
+    );
     headers.insert("Origin".to_string(), origin.to_string());
     headers.insert(
         "Referer".to_string(),
@@ -1302,6 +1307,11 @@ mod tests {
             headers.get("Referer").map(String::as_str),
             Some("https://www.codebuddy.cn/profile/plans-usage")
         );
+        assert_eq!(
+            headers.get("Accept-Language").map(String::as_str),
+            Some("zh"),
+            "国内版计费读请求语言为 zh"
+        );
 
         // 国际版账号：Origin/Referer 跟随国际版域，X-Domain 仍用账号自身 domain。
         let ai_headers = resource_auth_headers(&ai, api_base_for(&ai));
@@ -1316,6 +1326,11 @@ mod tests {
         assert_eq!(
             ai_headers.get("X-Domain").map(String::as_str),
             Some("www.workbuddy.ai")
+        );
+        assert_eq!(
+            ai_headers.get("Accept-Language").map(String::as_str),
+            Some("en"),
+            "国际版计费读请求语言为 en"
         );
 
         let workbuddy_headers = resource_auth_headers(&workbuddy, api_base_for(&workbuddy));
