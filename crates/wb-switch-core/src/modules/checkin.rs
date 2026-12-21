@@ -122,10 +122,28 @@ fn is_own_app_response(resp: &Value) -> bool {
 }
 
 /// 签到 / billing 接口请求头：在通用鉴权头基础上补官方 App 的 meter 头。
+///
+/// 5.12.0 起桌面端两个签到请求带 Electron 自己的 UA（Magpie 插件 `checkinAgent`），
+/// 不再是普通的 `WorkBuddy/<app>`。
 fn checkin_headers(account: &Value) -> HashMap<String, String> {
+    let variant = variant_of(account);
     let mut headers = build_auth_headers(account);
     headers.insert("X-Product".to_string(), "SaaS".to_string());
     headers.insert("X-IDE-Type".to_string(), "WorkBuddy".to_string());
+    headers.insert("User-Agent".to_string(), variant.checkin_user_agent());
+    headers
+}
+
+/// 裸 401 探活用的积分摘要请求头：它不属于签到路径，按普通计费读请求发
+/// `WorkBuddy/<app>` UA 与档位的 `Accept-Language`（插件 `meterAsked`）。
+fn resource_probe_headers(account: &Value) -> HashMap<String, String> {
+    let variant = variant_of(account);
+    let mut headers = checkin_headers(account);
+    headers.insert("User-Agent".to_string(), variant.client_user_agent());
+    headers.insert(
+        "Accept-Language".to_string(),
+        variant.billing_language().to_string(),
+    );
     headers
 }
 
@@ -142,7 +160,7 @@ fn skips_refresh_before_retry(_variant: WbVariant, resp: &Value) -> bool {
 /// 裸 401 探活：用同头请求积分摘要接口（无 `/v2` 前缀），能读通说明登录态没问题，
 /// 只是签到接口要求在官方 App 内完成；读不通才按登录态失效刷新重试。
 async fn resource_summary_readable(account: &Value, variant: WbVariant) -> bool {
-    let headers = checkin_headers(account);
+    let headers = resource_probe_headers(account);
     let paths = variant.billing_paths("/billing/meter/get-user-resource-summary");
     for path in paths {
         let url = format!("{}{path}", variant.api_endpoint());
@@ -1161,20 +1179,59 @@ mod tests {
         ));
     }
 
-    /// 签到头带上带官方 meter 身份字段（与 Magpie 插件的 billing 头一致）。
+    /// 签到头带上带官方 meter 身份字段（与 Magpie 插件的 billing 头一致），UA 为
+    /// 对应档位的 Electron UA；401 探活头改回普通计费读的 `WorkBuddy/<app>` + 语言。
     #[test]
     fn checkin_headers_include_meter_identity() {
-        let headers = checkin_headers(&json!({
+        let ai = json!({
             "uid": "u-1",
             "access_token": "at",
             "domain": "www.workbuddy.ai",
-        }));
+        });
+        let headers = checkin_headers(&ai);
         assert_eq!(headers.get("X-Product").map(String::as_str), Some("SaaS"));
         assert_eq!(
             headers.get("X-IDE-Type").map(String::as_str),
             Some("WorkBuddy")
         );
         assert_eq!(headers.get("X-User-Id").map(String::as_str), Some("u-1"));
+        assert_eq!(
+            headers.get("User-Agent").map(String::as_str),
+            Some(WbVariant::Ai.checkin_user_agent().as_str())
+        );
+        assert!(headers["User-Agent"].contains("WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5"));
+
+        let cn = json!({
+            "uid": "u-2",
+            "access_token": "at",
+            "domain": "www.codebuddy.cn",
+        });
+        let cn_headers = checkin_headers(&cn);
+        assert_eq!(
+            cn_headers.get("User-Agent").map(String::as_str),
+            Some(WbVariant::Cn.checkin_user_agent().as_str())
+        );
+        assert!(cn_headers["User-Agent"].contains("WorkBuddy/5.13.2 Chrome/"));
+        assert!(!cn_headers.contains_key("Accept-Language"));
+
+        let ai_probe = resource_probe_headers(&ai);
+        assert_eq!(
+            ai_probe.get("User-Agent").map(String::as_str),
+            Some("WorkBuddy/5.12.5")
+        );
+        assert_eq!(
+            ai_probe.get("Accept-Language").map(String::as_str),
+            Some("en")
+        );
+        let cn_probe = resource_probe_headers(&cn);
+        assert_eq!(
+            cn_probe.get("User-Agent").map(String::as_str),
+            Some("WorkBuddy/5.13.2")
+        );
+        assert_eq!(
+            cn_probe.get("Accept-Language").map(String::as_str),
+            Some("zh")
+        );
     }
 
     /// 裸 401 探活成功后返回 ownApp 业务结果：归类为 inactive，不得再触发刷新。

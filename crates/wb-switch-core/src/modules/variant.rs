@@ -26,6 +26,23 @@ const CN_CODEBUDDY_DOMAIN: &str = "www.codebuddy.cn";
 /// CodeBuddy 系产品域：国际版（客户端 `product.json` 的 externalDomain 成员）。
 const AI_CODEBUDDY_DOMAIN: &str = "www.codebuddy.ai";
 
+/// 客户端版本与 UA 组成（对照 Magpie WorkBuddy 插件 `SITES` 的 `app` / `appName` /
+/// `electron` / `billingLanguage`，2026-12-21 插件 0.2.80）：
+/// - 国内版 WorkBuddy 5.13.2，产品标识 `WorkBuddy`，计费接口语言 `zh`；
+/// - 国际版 WorkBuddy AI 5.12.5，产品标识 `workbuddy-ai`，计费接口语言 `en`；
+/// - 两档位 Electron 均为 37.10.3（Chrome 138.0.7204.251）。
+const CN_CLIENT_APP_VERSION: &str = "5.13.2";
+const AI_CLIENT_APP_VERSION: &str = "5.12.5";
+const CN_APP_NAME: &str = "WorkBuddy";
+const AI_APP_NAME: &str = "workbuddy-ai";
+/// Electron `productName` 去掉空格后的名字（Chromium 写进 UA 的形态）。
+const CN_ELECTRON_NAME: &str = "WorkBuddy";
+const AI_ELECTRON_NAME: &str = "WorkBuddyAI";
+const ELECTRON_CHROME_VERSION: &str = "138.0.7204.251";
+const ELECTRON_VERSION: &str = "37.10.3";
+const CN_BILLING_LANGUAGE: &str = "zh";
+const AI_BILLING_LANGUAGE: &str = "en";
+
 const CN_AUTH_FILE_NAME: &str = "workbuddy-desktop.info";
 const AI_AUTH_FILE_NAME: &str = "workbuddy-desktop-ai.info";
 const CN_DATA_ROOT: &str = ".workbuddy";
@@ -193,6 +210,65 @@ impl WbVariant {
             Self::Cn => WORKBUDDY_PLATFORM,
             Self::Ai => AI_OAUTH_PLATFORM,
         }
+    }
+
+    /// 客户端版本号（对齐 Magpie WorkBuddy 插件 `SITES[].app`）。
+    pub fn client_app_version(self) -> &'static str {
+        match self {
+            Self::Cn => CN_CLIENT_APP_VERSION,
+            Self::Ai => AI_CLIENT_APP_VERSION,
+        }
+    }
+
+    /// 客户端 `product.json` 的 `applicationName`（国内 `WorkBuddy` / 国际 `workbuddy-ai`）。
+    pub fn client_app_name(self) -> &'static str {
+        match self {
+            Self::Cn => CN_APP_NAME,
+            Self::Ai => AI_APP_NAME,
+        }
+    }
+
+    /// 计费 / 资源读接口的 `Accept-Language`（插件 `SITES[].billingLanguage`）。
+    pub fn billing_language(self) -> &'static str {
+        match self {
+            Self::Cn => CN_BILLING_LANGUAGE,
+            Self::Ai => AI_BILLING_LANGUAGE,
+        }
+    }
+
+    /// 账号域 / billing 接口的客户端 UA：`WorkBuddy/<app>`（插件 `call()` / `meterAsked()`）。
+    pub fn client_user_agent(self) -> String {
+        format!("WorkBuddy/{}", self.client_app_version())
+    }
+
+    /// 签到接口的 Electron UA（插件 `checkinAgent()`）。
+    ///
+    /// 5.12.0 起桌面端用 Electron 自身的 UA 发两个签到请求；Chromium 的 OS 文本只区分
+    /// macOS 与其它平台（后者按 Windows 文本，与插件 `process.platform === "darwin"` 一致）。
+    pub fn checkin_user_agent(self) -> String {
+        self.checkin_user_agent_at(HostOs::current())
+    }
+
+    fn checkin_user_agent_at(self, os: HostOs) -> String {
+        let os_text = match os {
+            HostOs::Macos => "Macintosh; Intel Mac OS X 10_15_7",
+            _ => "Windows NT 10.0; Win64; x64",
+        };
+        let app = self.client_app_version();
+        let electron_name = match self {
+            Self::Cn => CN_ELECTRON_NAME,
+            Self::Ai => AI_ELECTRON_NAME,
+        };
+        // 桌面端在 Electron UA 里补 `<applicationName>/<app>`；两者同名（国内版）时只出现一次。
+        let names = if electron_name.eq_ignore_ascii_case(self.client_app_name()) {
+            format!("{electron_name}/{app}")
+        } else {
+            format!("{electron_name}/{app} {}/{app}", self.client_app_name())
+        };
+        format!(
+            "Mozilla/5.0 ({os_text}) AppleWebKit/537.36 (KHTML, like Gecko) {names} \
+             Chrome/{ELECTRON_CHROME_VERSION} Electron/{ELECTRON_VERSION} Safari/537.36"
+        )
     }
 
     /// billing 接口路径候选（顺序即回落顺序）。
@@ -760,6 +836,44 @@ mod tests {
         let ai_app = WbVariant::Ai.macos_default_app_path();
         assert_eq!(ai_app.parent(), Some(Path::new("/Applications")));
         assert_eq!(ai_app.file_name().unwrap(), "WorkBuddy AI.app");
+    }
+
+    #[test]
+    fn client_identity_and_user_agents_match_workbuddy_plugin() {
+        assert_eq!(WbVariant::Cn.client_app_version(), "5.13.2");
+        assert_eq!(WbVariant::Ai.client_app_version(), "5.12.5");
+        assert_eq!(WbVariant::Cn.client_app_name(), "WorkBuddy");
+        assert_eq!(WbVariant::Ai.client_app_name(), "workbuddy-ai");
+        assert_eq!(WbVariant::Cn.client_user_agent(), "WorkBuddy/5.13.2");
+        assert_eq!(WbVariant::Ai.client_user_agent(), "WorkBuddy/5.12.5");
+        assert_eq!(WbVariant::Cn.billing_language(), "zh");
+        assert_eq!(WbVariant::Ai.billing_language(), "en");
+
+        // 插件 checkinAgent()：5.12.0 起签到请求带 Electron UA；国内版 applicationName 与
+        // Electron 名同为 WorkBuddy（只出现一次），国际版两个名字都出现。
+        assert_eq!(
+            WbVariant::Cn.checkin_user_agent_at(HostOs::Macos),
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+             (KHTML, like Gecko) WorkBuddy/5.13.2 Chrome/138.0.7204.251 Electron/37.10.3 \
+             Safari/537.36"
+        );
+        assert_eq!(
+            WbVariant::Ai.checkin_user_agent_at(HostOs::Windows),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+             (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 \
+             Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+        );
+        // 插件里只有 darwin 用 Mac 文本，其余平台（含 Linux）都用 Windows 文本。
+        assert_eq!(
+            WbVariant::Cn.checkin_user_agent_at(HostOs::Linux),
+            WbVariant::Cn.checkin_user_agent_at(HostOs::Windows)
+        );
+        assert!(WbVariant::Cn
+            .checkin_user_agent()
+            .contains("WorkBuddy/5.13.2 Chrome/"));
+        assert!(WbVariant::Ai
+            .checkin_user_agent()
+            .contains("WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/"));
     }
 
     #[test]
