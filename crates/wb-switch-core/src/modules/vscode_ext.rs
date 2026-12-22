@@ -154,47 +154,99 @@ pub fn build_ext_session_json(acc: &Value, existing: Option<&str>) -> String {
     let access_token = get_str(acc, "access_token").unwrap_or_default();
     let token_type = get_str(acc, "token_type").unwrap_or_else(|| "Bearer".to_string());
     let expires_at = acc.get("expiresAt").and_then(|v| v.as_i64()).unwrap_or(0);
-    let refresh_expires_at = acc.get("refreshExpiresAt").and_then(|v| v.as_i64());
+    let now = now_ms();
+    let expires_in = ((expires_at - now) / 1000).max(0);
 
     let mut root: serde_json::Map<String, Value> = existing
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
+    let existing_uid = root
+        .get("account")
+        .and_then(|a| get_str(a, "uid"))
+        .unwrap_or_default();
+    let same_account = !uid.is_empty() && existing_uid == uid;
 
-    // 目标账号条目：显式 lastLogin=true，供顶层 account 与 accounts[] upsert 复用。
+    // 目标账号的 refresh 到期时间：账号库（含客户端信封留档）优先；缺失时只有同一账号
+    // 才允许沿用既有值，跨账号切换不能把上一账号的到期时间带过来。
+    let target_refresh_expires =
+        acc.get("refreshExpiresAt")
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                acc.get("client_auth")
+                    .and_then(|client| client.get("refreshExpiresAt"))
+                    .and_then(Value::as_i64)
+            });
+    let refresh_expires_at = target_refresh_expires.unwrap_or_else(|| {
+        if same_account {
+            root.get("auth")
+                .and_then(|a| a.get("refreshExpiresAt"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    });
+    let refresh_expires_in = if refresh_expires_at > 0 {
+        ((refresh_expires_at - now) / 1000).max(0)
+    } else {
+        0
+    };
+
+    // 目标账号条目：显式 lastLogin=true，并补齐扩展认识的 id / label；命中既有
+    // accounts[] 时合并旧条目里扩展私有字段，不整体丢弃。
     let mut account_obj = build_account_obj(acc);
+    let label = get_str(acc, "nickname")
+        .or_else(|| get_str(&account_obj, "nickname"))
+        .unwrap_or_default();
     if let Some(map) = account_obj.as_object_mut() {
         map.insert("lastLogin".to_string(), json!(true));
+        if !uid.is_empty() {
+            map.entry("id".to_string()).or_insert_with(|| json!(uid));
+        }
+        map.entry("label".to_string())
+            .or_insert_with(|| json!(label));
+    }
+    if let Some(existing_entry) =
+        root.get("accounts")
+            .and_then(Value::as_array)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| account_entry_key(entry) == Some(uid.as_str()))
+            })
+    {
+        if let (Some(map), Some(old)) = (account_obj.as_object_mut(), existing_entry.as_object()) {
+            for (key, value) in old {
+                map.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+            map.insert("lastLogin".to_string(), json!(true));
+        }
     }
 
     // auth 同样走 merge：以既有 auth 为底，只覆盖身份/凭据键，扩展私有键
-    //（`scope` / `sessionState` / `notBeforePolicy` 等）原样保留。
+    //（`scope` / `sessionState` / `notBeforePolicy` 等）原样保留；首次写入补齐默认值。
     let mut auth: serde_json::Map<String, Value> = root
         .get("auth")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    auth.entry("scope".to_string())
+        .or_insert_with(|| json!("openid profile offline_access email"));
+    auth.entry("sessionState".to_string())
+        .or_insert_with(|| json!(""));
+    auth.entry("notBeforePolicy".to_string())
+        .or_insert_with(|| json!(0));
     auth.insert("accessToken".to_string(), json!(access_token));
     auth.insert("refreshToken".to_string(), json!(refresh_token));
     auth.insert("tokenType".to_string(), json!(token_type));
     auth.insert("domain".to_string(), json!(domain));
     auth.insert("expiresAt".to_string(), json!(expires_at));
-    // 注：`expiresIn` / `refreshExpiresIn` 刻意沿用写绝对时间的既有写法，与线上已验证的
-    // CN IDE 实现（`codebuddy_cn_ide::build_session_json`）保持一致，不在本次修正。
-    auth.insert("expiresIn".to_string(), json!(expires_at));
-    auth.insert("refreshExpiresIn".to_string(), json!(0));
-    match refresh_expires_at {
-        // 账号库优先
-        Some(value) => {
-            auth.insert("refreshExpiresAt".to_string(), json!(value));
-        }
-        // 账号库没有：保留既有值；连既有值也没有时维持旧的 0（不让键凭空消失）。
-        None if !auth.contains_key("refreshExpiresAt") => {
-            auth.insert("refreshExpiresAt".to_string(), json!(0));
-        }
-        None => {}
-    }
-    auth.insert("lastRefreshTime".to_string(), json!(now_ms()));
+    // 对齐官方语义：expiresIn / refreshExpiresIn 是相对当前时间的剩余秒数。
+    auth.insert("expiresIn".to_string(), json!(expires_in));
+    auth.insert("refreshExpiresAt".to_string(), json!(refresh_expires_at));
+    auth.insert("refreshExpiresIn".to_string(), json!(refresh_expires_in));
+    auth.insert("lastRefreshTime".to_string(), json!(now));
 
     root.insert("id".to_string(), json!(PAYLOAD_ID));
     root.insert("token".to_string(), json!(access_token));
@@ -721,6 +773,13 @@ fn switch_message(name: &str, restarted: bool, relaunch_error: Option<&str>) -> 
 pub(crate) fn validate_switch_target(account_id: &str) -> Result<(Value, PathBuf), String> {
     let acc =
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
+    if account::is_envelope(&acc, "access_token") {
+        return Err(
+            "该账号凭据为 WorkBuddy 加密信封态，无法直接注入 VS Code CodeBuddy 插件；\
+             请通过「OAuth 扫码登录」重新添加该账号后再切换。"
+                .to_string(),
+        );
+    }
     let token = get_str(&acc, "access_token")
         .ok_or_else(|| "账号缺少 access_token，无法注入 VS Code CodeBuddy 插件".to_string())?;
     if token.is_empty() {
@@ -979,20 +1038,25 @@ mod tests {
 
     #[test]
     fn ext_session_json_merge_upserts_accounts_and_preserves_fields() {
+        let now = now_ms();
+        let expires_at = now + 3_600_000;
+        let refresh_expires_at = now + 7_200_000;
         let acc = json!({
             "uid": "u-99",
             "nickname": "新账号",
             "access_token": "tok-new",
             "refresh_token": "rt-new",
             "domain": "www.codebuddy.cn",
-            "expiresAt": 42_i64,
-            "refreshExpiresAt": 1_700_000_000_000_i64,
+            "expiresAt": expires_at,
+            "refreshExpiresAt": refresh_expires_at,
         });
         let existing = r#"{"accounts":[{"uid":"old","lastLogin":true}],"id":"Tencent-Cloud.coding-copilot","craftSettings":{"x":1},"converted":true,"auth":{"accessToken":"tok-old","scope":"all","sessionState":"logged_in","notBeforePolicy":0,"refreshExpiresAt":111,"expiresIn":5184000}}"#;
         let s = build_ext_session_json(&acc, Some(existing));
         let v: Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["accessToken"], "u-99+tok-new");
         assert_eq!(v["account"]["uid"], "u-99");
+        assert_eq!(v["account"]["id"], "u-99");
+        assert_eq!(v["account"]["label"], "新账号");
         assert_eq!(v["account"]["lastLogin"], true);
         // 旧账号条目仍在，但被标记为非当前登录
         assert_eq!(v["accounts"][0]["uid"], "old");
@@ -1012,17 +1076,25 @@ mod tests {
         assert_eq!(v["auth"]["refreshToken"], "rt-new");
         assert_eq!(v["auth"]["tokenType"], "Bearer");
         assert_eq!(v["auth"]["domain"], "www.codebuddy.cn");
-        assert_eq!(v["auth"]["expiresAt"], 42);
+        assert_eq!(v["auth"]["expiresAt"], expires_at);
         // refreshExpiresAt 取账号库的值（不再写 0）
-        assert_eq!(v["auth"]["refreshExpiresAt"], 1_700_000_000_000_i64);
-        // expiresIn 刻意沿用「写绝对时间」的既有写法（与 CN IDE 已验证实现一致）
-        assert_eq!(v["auth"]["expiresIn"], 42);
-        assert_eq!(v["auth"]["refreshExpiresIn"], 0);
+        assert_eq!(v["auth"]["refreshExpiresAt"], refresh_expires_at);
+        // expiresIn / refreshExpiresIn 是相对当前时间的剩余秒数，不是绝对毫秒。
+        let expires_in = v["auth"]["expiresIn"].as_i64().unwrap();
+        let refresh_expires_in = v["auth"]["refreshExpiresIn"].as_i64().unwrap();
+        assert!(
+            (3_590..=3_600).contains(&expires_in),
+            "expiresIn 应为相对秒数: {expires_in}"
+        );
+        assert!(
+            (7_190..=7_200).contains(&refresh_expires_in),
+            "refreshExpiresIn 应为相对秒数: {refresh_expires_in}"
+        );
     }
 
-    /// F4：账号库没有 `refreshExpiresAt` 时保留既有 auth 里的值（而非写 0）。
+    /// 跨账号切换不能继承上一账号的 refreshExpiresAt；只有同一账号且账号库缺失时才保留。
     #[test]
-    fn ext_session_json_keeps_existing_auth_refresh_expires_at_without_account_value() {
+    fn ext_session_json_does_not_inherit_refresh_expires_at_across_accounts() {
         let acc = json!({
             "uid": "u-7",
             "nickname": "无 refreshExpiresAt",
@@ -1030,12 +1102,18 @@ mod tests {
             "domain": "www.codebuddy.cn",
             "expiresAt": 7_i64,
         });
-        let existing = r#"{"auth":{"refreshExpiresAt":777,"scope":"all"}}"#;
-        let s = build_ext_session_json(&acc, Some(existing));
-        let v: Value = serde_json::from_str(&s).unwrap();
-        assert_eq!(v["auth"]["refreshExpiresAt"], 777);
+        // 既有 auth 属于别的 / 未知账号：不能带过来。
+        let other =
+            r#"{"account":{"uid":"someone-else"},"auth":{"refreshExpiresAt":777,"scope":"all"}}"#;
+        let v: Value = serde_json::from_str(&build_ext_session_json(&acc, Some(other))).unwrap();
+        assert_eq!(v["auth"]["refreshExpiresAt"], 0);
         assert_eq!(v["auth"]["scope"], "all");
         assert_eq!(v["auth"]["accessToken"], "tok-7");
+
+        // 同一账号：允许保留既有 refreshExpiresAt。
+        let same = r#"{"account":{"uid":"u-7"},"auth":{"refreshExpiresAt":777,"scope":"all"}}"#;
+        let v: Value = serde_json::from_str(&build_ext_session_json(&acc, Some(same))).unwrap();
+        assert_eq!(v["auth"]["refreshExpiresAt"], 777);
     }
 
     /// F4：既无账号库值也无既有 auth（未登录）时维持旧载荷形状（键在、值为 0）。

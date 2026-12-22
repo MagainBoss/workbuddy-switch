@@ -739,6 +739,18 @@ foreach ($hive in $unHives) {
 $out | ForEach-Object { $_ }
 "#;
 
+/// Uninstall 项的 DisplayName 匹配正则（按档位隔离）。
+///
+/// 实机注册表：国内版为 `WorkBuddy 5.12.3`，国际版为 `WorkBuddy AI 5.12.5`
+///（带空格，且 InstallLocation 可能为空）。不能直接用进程映像名拼正则：
+/// `WorkBuddy` 会误命中 `WorkBuddy AI ...`，而 `WorkBuddyAI` 匹配不到带空格的名字。
+fn windows_uninstall_display_match(variant: WbVariant) -> &'static str {
+    match variant {
+        WbVariant::Cn => r"^WorkBuddy(?!\s*AI\b)(\s+.*)?$",
+        WbVariant::Ai => r"^WorkBuddy\s*AI\b.*$",
+    }
+}
+
 /// 注册表探测脚本（App Paths + Uninstall，含 WOW6432Node）。
 /// 按档位替换映像名与 DisplayName 匹配模式，避免跨档位互相发现。
 fn windows_registry_probe_script(variant: WbVariant) -> String {
@@ -747,10 +759,10 @@ fn windows_registry_probe_script(variant: WbVariant) -> String {
         .map(|name| format!("'{name}'"))
         .collect();
     let app_names = quoted_exes.join(",");
-    let display_match = variant.windows_image_names().join("|");
+    let display_match = windows_uninstall_display_match(variant);
     WINDOWS_REGISTRY_PROBE_TEMPLATE
         .replace("__APP_EXE_NAMES__", &app_names)
-        .replace("__DISPLAY_MATCH__", &display_match)
+        .replace("__DISPLAY_MATCH__", display_match)
 }
 
 #[cfg(target_os = "windows")]
@@ -1683,12 +1695,12 @@ mod tests {
     fn registry_probe_script_is_variant_scoped() {
         let ai = windows_registry_probe_script(WbVariant::Ai);
         assert!(ai.contains("@('WorkBuddyAI.exe','WorkBuddyAI-app.exe')"));
-        assert!(ai.contains("-notmatch 'WorkBuddyAI|WorkBuddyAI-app'"));
+        assert!(ai.contains(r"-notmatch '^WorkBuddy\s*AI\b.*$'"));
         assert!(ai.contains("workbuddy-switch|wb-switch"), "自排除保留");
 
         let cn = windows_registry_probe_script(WbVariant::Cn);
         assert!(cn.contains("@('WorkBuddy.exe','WorkBuddy-app.exe')"));
-        assert!(cn.contains("-notmatch 'WorkBuddy|WorkBuddy-app'"));
+        assert!(cn.contains(r"-notmatch '^WorkBuddy(?!\s*AI\b)(\s+.*)?$'"));
         assert!(!cn.contains("CodeBuddy.exe"));
     }
 

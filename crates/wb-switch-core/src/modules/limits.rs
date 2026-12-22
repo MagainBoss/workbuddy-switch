@@ -36,6 +36,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
@@ -388,6 +389,9 @@ fn windowed_log_files(logs_root: &Path, cutoff_ms: i64) -> Vec<PathBuf> {
 }
 
 /// 递归收集候选日志文件（日期目录下可能还有 `sdk/conversations/` 一层）。
+///
+/// 5.12 / 5.13 客户端会把会话日志轮转为 `*.log.1`，或在 `sdk/` 下打包成
+/// `conversations.zip`；两类都可能带限额事件，必须一并纳入扫描。
 fn log_files(root: &Path, output: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -396,10 +400,31 @@ fn log_files(root: &Path, output: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             log_files(&path, output);
-        } else if path.extension().and_then(|extension| extension.to_str()) == Some("log") {
+        } else if is_log_candidate(&path) || is_conversations_archive(&path) {
             output.push(path);
         }
     }
+}
+
+/// 是否日志文件：`*.log` 或轮转文件 `*.log.<数字>`。
+fn is_log_candidate(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name.ends_with(".log") {
+        return true;
+    }
+    name.rsplit_once(".log.")
+        .is_some_and(|(_, suffix)| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// 是否压缩的会话日志归档（`<logs>/<日期>/sdk/conversations.zip`）。
+fn is_conversations_archive(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("conversations.zip"))
 }
 
 /// 逐行解析限额事件（文件已由粗筛确认命中）。
@@ -715,7 +740,17 @@ fn session_from_file_name(path: &Path) -> Option<String> {
     if conversations.parent()?.file_name()?.to_str()? != SDK_LOG_DIR {
         return None;
     }
-    let stem = path.file_stem()?.to_str()?;
+    let name = path.file_name()?.to_str()?;
+    // 兼容 `.log` 与轮转文件 `.log.1` / `.log.2`。
+    let stem = if let Some(stem) = name.strip_suffix(".log") {
+        stem
+    } else {
+        let (stem, suffix) = name.rsplit_once(".log.")?;
+        if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        stem
+    };
     let looks_like_uuid = stem.len() == 36
         && stem.matches('-').count() == 4
         && stem.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
@@ -723,6 +758,10 @@ fn session_from_file_name(path: &Path) -> Option<String> {
 }
 
 fn scan_file(path: &Path, format: LogFormat, auth: AuthMarker, hits: &mut Vec<Hit>) {
+    if is_conversations_archive(path) {
+        scan_conversations_archive(path, format, auth, hits);
+        return;
+    }
     let Ok(bytes) = std::fs::read(path) else {
         return;
     };
@@ -736,6 +775,59 @@ fn scan_file(path: &Path, format: LogFormat, auth: AuthMarker, hits: &mut Vec<Hi
     match session_from_file_name(path) {
         Some(session) => hits.extend(scan_text_scoped(&text, format, auth, Some(&session))),
         None => hits.extend(scan_text(&text, format, auth)),
+    }
+}
+
+/// 扫描 `sdk/conversations.zip` 里的每个 `.log` 条目（只读、内存解压）。
+fn scan_conversations_archive(
+    path: &Path,
+    format: LogFormat,
+    auth: AuthMarker,
+    hits: &mut Vec<Hit>,
+) {
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return;
+    };
+    for index in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(index) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let entry_name = entry.name().to_string();
+        let Some(file_name) = Path::new(&entry_name)
+            .file_name()
+            .and_then(|name| name.to_str())
+        else {
+            continue;
+        };
+        // 归档内是平铺的 `<会话 UUID>.log` / `*-warning.log`；构造等价路径用于
+        // 会话 id 与会话日志归属判定。
+        let logical = Path::new(SDK_LOG_DIR)
+            .join(SDK_CONVERSATIONS_DIR)
+            .join(file_name);
+        if !is_log_candidate(&logical) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if entry.read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        if !QUOTA_MARKERS
+            .iter()
+            .any(|marker| contains(&bytes, marker.as_bytes()))
+        {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        match session_from_file_name(&logical) {
+            Some(session) => hits.extend(scan_text_scoped(&text, format, auth, Some(&session))),
+            None => hits.extend(scan_text(&text, format, auth)),
+        }
     }
 }
 
@@ -1790,6 +1882,56 @@ mod tests {
         // 不给文件级会话 id 时保持上游行为（未知），避免把别的会话的模型误归因过来。
         let without = dedupe(scan_text(&text, LogFormat::WorkBuddy, AuthMarker::None));
         assert_eq!(without[0].model, None);
+    }
+
+    /// 5.12 / 5.13 的 SDK 会话日志会轮转成 `.log.1` 或打包成 `conversations.zip`；
+    /// 两类都要被枚举、识别出文件级会话 id 并解析出限额事件。
+    #[test]
+    fn rotated_and_zipped_sdk_logs_are_collected_and_scanned() {
+        use std::io::Write as _;
+        let root = temp_dir("rotated-zip");
+        let conversations = root.join("2026-12-20").join("sdk").join("conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        let session = "b3df1149-8a3f-4d73-b7a4-c71c46e15762";
+        let quota = cn_quota_with(session, CN_REQUEST, "2026-09-19 13:49:50");
+        let text = [
+            "2026-09-18T07:37:17.657Z method:sendPrompt {\"instanceId\":\"ci-3\",\"modelId\":\"hy4-preview-f\"}"
+                .to_string(),
+            format!("2026-09-18T07:40:22.997Z runtime.applyStopReason {{\"preview\":\"{quota}\"}}"),
+        ]
+        .join("\n");
+        let rotated = conversations.join(format!("{session}.log.1"));
+        std::fs::write(&rotated, &text).unwrap();
+        assert!(is_log_candidate(&rotated));
+        assert_eq!(session_from_file_name(&rotated).as_deref(), Some(session));
+
+        let archive = root
+            .join("2026-12-20")
+            .join("sdk")
+            .join("conversations.zip");
+        {
+            let file = std::fs::File::create(&archive).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file(format!("{session}.log"), options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let files = windowed_log_files(&root, 0);
+        assert!(files.iter().any(|path| path.ends_with("conversations.zip")));
+        assert!(files
+            .iter()
+            .any(|path| path.ends_with(format!("{session}.log.1"))));
+
+        let mut hits = Vec::new();
+        scan_file(&rotated, LogFormat::WorkBuddy, AuthMarker::None, &mut hits);
+        scan_file(&archive, LogFormat::WorkBuddy, AuthMarker::None, &mut hits);
+        let events = dedupe(hits);
+        assert!(!events.is_empty(), "轮转日志与压缩包都应解析出限额事件");
+        assert_eq!(events[0].session_id.as_deref(), Some(session));
+        assert_eq!(events[0].model.as_deref(), Some("hy4-preview-f"));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// SDK 文件会话身份必须落在 `logs/<日期>/sdk/conversations/<UUID>.log` 形态上：

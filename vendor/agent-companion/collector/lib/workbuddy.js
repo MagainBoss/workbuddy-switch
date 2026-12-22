@@ -38,10 +38,23 @@ function isOurHook(command = '') {
   return isNativeWorkBuddyHook(command) || isPythonWorkBuddyHook(command);
 }
 
-export function workBuddySettingsCandidates(home = os.homedir()) {
+function configDirFromEnv(value, home) {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (!raw) return null;
+  const expanded = raw === '~'
+    ? home
+    : raw.startsWith('~/') || raw.startsWith('~\\')
+      ? path.join(home, raw.slice(2))
+      : raw;
+  return path.isAbsolute(expanded) ? expanded : null;
+}
+
+export function workBuddySettingsCandidates(home = os.homedir(), env = process.env) {
+  const aiDir = configDirFromEnv(env.WORKBUDDY_AI_CONFIG_DIR, home) || path.join(home, '.workbuddy-ai');
+  const cnDir = configDirFromEnv(env.WORKBUDDY_CONFIG_DIR, home) || path.join(home, '.workbuddy');
   return [
-    { label: 'international', dir: path.join(home, '.workbuddy-ai'), settingsPath: path.join(home, '.workbuddy-ai', 'settings.json') },
-    { label: 'domestic', dir: path.join(home, '.workbuddy'), settingsPath: path.join(home, '.workbuddy', 'settings.json') },
+    { label: 'international', dir: aiDir, settingsPath: path.join(aiDir, 'settings.json') },
+    { label: 'domestic', dir: cnDir, settingsPath: path.join(cnDir, 'settings.json') },
   ];
 }
 
@@ -63,6 +76,10 @@ export function defaultWorkBuddyPaths(home = os.homedir()) {
 }
 
 function hookCommand(scriptPath) {
+  if (process.platform === 'win32') {
+    // Windows 的 hook 执行器走 cmd.exe，没有 /usr/bin/python3；用双引号 + 正斜杠路径。
+    return `python "${String(scriptPath).replace(/\\/g, '/')}"`;
+  }
   return `/usr/bin/python3 ${scriptPath}`;
 }
 

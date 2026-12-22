@@ -39,7 +39,8 @@ pub fn match_host(stdout: &str, bundles: &[&str]) -> bool {
 /// the app, and a lone helper can only delay the exit by one miss.
 pub fn host_images(kind: &str) -> &'static [&'static str] {
     match kind {
-        "workbuddy" => &["WorkBuddy", "WorkBuddyAI"],
+        // 5.12.3+ 版本化布局下常驻的是 versions/<版本>/<name>-app.exe。
+        "workbuddy" => &["WorkBuddy", "WorkBuddyAI", "WorkBuddy-app", "WorkBuddyAI-app"],
         "codebuddy-ide" => &["CodeBuddy", "CodeBuddy CN"],
         // The VS Code family shares the plugin hook payload client=vscode; any
         // one live member keeps that host kind alive.
