@@ -20,7 +20,7 @@ export const HOST_BUNDLES = {
 // the main image name, so "any hit" is the right granularity: helpers exit with
 // the app, and a lone helper can only delay the exit by one miss.
 export const HOST_IMAGES = {
-  workbuddy: ['WorkBuddy', 'WorkBuddyAI'],
+  workbuddy: ['WorkBuddy', 'WorkBuddyAI', 'WorkBuddy-app', 'WorkBuddyAI-app'],
   'codebuddy-ide': ['CodeBuddy', 'CodeBuddy CN'],
   vscode: ['Code', 'Code - Insiders', 'VSCodium', 'Cursor', 'Windsurf'],
 };

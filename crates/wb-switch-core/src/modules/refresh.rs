@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::modules::account::{
-    account_display_name, build_auth_headers, find_account, get_str, is_envelope, upsert_account,
+    account_display_name, enterprise_id_of, find_account, get_str, is_envelope, upsert_account,
     variant_of,
 };
 use crate::modules::auth_file::{self, AuthCredentialSnapshot};
@@ -93,8 +93,10 @@ fn refresh_url(account: &Value) -> String {
     )
 }
 
-/// 构造刷新请求头：鉴权头 + 刷新会话头。
+/// 构造刷新请求头（对齐 Magpie WorkBuddy 插件 `spend()` + `call()`）。
 ///
+/// 刷新请求**不**带过期的 access token 的 `Authorization` / `X-User-Id`：插件与客户端
+/// 只用 `X-Refresh-Token` 换新凭据；带上过期 Bearer 会被网关先按 401 拒绝。
 /// `X-Auth-Refresh-Source: plugin` 必须保留：两个档位的官方客户端刷新时都发送该头，
 /// 缺失时网关会把这次刷新判定成另一个 client 来源，国际版实测返回
 /// `invalid_grant: Invalid refresh token`（code 12153）。UA 走客户端自身的
@@ -102,10 +104,23 @@ fn refresh_url(account: &Value) -> String {
 /// 避免将来被顺手删掉。
 fn refresh_headers(account: &Value, refresh_token: &str) -> HashMap<String, String> {
     let variant = variant_of(account);
-    let mut headers = build_auth_headers(account);
+    let mut headers = HashMap::new();
+    headers.insert("Accept".to_string(), "application/json".to_string());
     headers.insert("User-Agent".to_string(), variant.client_user_agent());
     headers.insert("X-Refresh-Token".to_string(), refresh_token.to_string());
     headers.insert("X-Auth-Refresh-Source".to_string(), "plugin".to_string());
+    let domain = get_str(account, "domain").unwrap_or_else(|| {
+        variant
+            .api_endpoint()
+            .trim_start_matches("https://")
+            .trim_end_matches('/')
+            .to_string()
+    });
+    headers.insert("X-Domain".to_string(), domain);
+    if let Some(enterprise_id) = enterprise_id_of(account) {
+        headers.insert("X-Enterprise-Id".to_string(), enterprise_id.clone());
+        headers.insert("X-Tenant-Id".to_string(), enterprise_id);
+    }
     headers
 }
 
@@ -191,27 +206,34 @@ fn apply_refresh_token_fields(account: &mut Value, data: &Value) {
 
 /// 服务端是否**明确**表示这条 refresh 会话已经不可用。
 ///
-/// 只有命中这些信号才允许标记「需重新登录」（与 magpie 的口径一致）：
-/// refresh token 被拒（401 / 12153 / `invalid_grant` / `revoked`）。
-/// 网络错误（code -1）、网关 5xx、429 一律按瞬时失败处理——把它们当成掉登录会让
-/// 一次断网就把整个账号库标红。
+/// 对齐 Magpie 插件 `signInGone`（README「Since 0.2.72」）：只有
+/// - code 12153（refresh token revoked / invalid_grant），
+/// - 任意响应消息包含 `invalid_grant`，
+/// - 或 HTTP 401 且消息明确写 `refresh token revoked`
+///
+/// 才判定登录态消失。裸 401（网关前门拒绝）、`invalid_token`、5xx、429、断网与超时
+/// 都是瞬时失败——把裸 401 当成掉登录会在 access token 过期被网关先拒时误标账号，
+/// 一次断网也会把整个账号库标红。
 fn is_definitive_rejection(code: i64, message: &str) -> bool {
-    if matches!(code, 401 | 12153) {
+    if code == 12153 {
         return true;
     }
     let message = message.to_ascii_lowercase();
-    [
-        "invalid_grant",
-        "invalid_token",
-        "refresh token revoked",
-        "invalid refresh token",
-        "token has been revoked",
-        "session doesn't have required client",
-        // 实测 `10000:token format error`：refresh token 格式已损坏，重试无意义。
-        "token format error",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
+    if message.contains("invalid_grant") {
+        return true;
+    }
+    code == 401 && message.contains("refresh token revoked")
+}
+
+/// 最新一代凭据是否由官方客户端持有（加密信封留档在 `client_auth`）。
+///
+/// 客户端续期会把 refresh token 轮转掉，账号库里的明文 refresh token 已被消费；
+/// 再拿明文去刷新会触发服务端复用检测（12153 / 整族吊销），必须让出。
+fn client_owned(account: &Value) -> bool {
+    account
+        .get("client_auth")
+        .map(Value::is_object)
+        .unwrap_or(false)
 }
 
 /// 第 `failures` 次瞬时失败后要等多久再试：1 分钟起逐次翻倍，封顶 [`MAX_BACKOFF_MS`]。
@@ -295,6 +317,13 @@ fn plan_from_snapshot(account: &Value, snapshot: &AuthCredentialSnapshot) -> Aut
     if get_str(account, "uid").as_deref() != Some(snapshot.uid.as_str()) {
         return AuthFilePlan::Ignore;
     }
+    // 个人版与企业版可以共享 uid：认证文件带了企业 ID 时必须一致才算同一条登录；
+    // 文件未带企业 ID（个人版 / 旧格式）时按 uid 匹配。
+    if let Some(snap_enterprise) = snapshot.enterprise_id.as_deref() {
+        if enterprise_id_of(account).unwrap_or_default() != snap_enterprise {
+            return AuthFilePlan::Ignore;
+        }
+    }
     if snapshot.access_token == account.get("access_token").cloned().unwrap_or(Value::Null) {
         return AuthFilePlan::Ignore;
     }
@@ -362,6 +391,7 @@ fn adopt_from_auth_file(account: &mut Value) -> AuthFilePlan {
 
 /// 刷新成功后是否要把新 token 写回认证文件：该账号就是客户端当前登录账号，
 /// 且文件里仍是**我们刚消费掉的那一代**（客户端没抢先续期，否则不能拿明文覆盖信封）。
+#[cfg(test)]
 fn should_write_back(
     account: &Value,
     snapshot: &AuthCredentialSnapshot,
@@ -373,6 +403,11 @@ fn should_write_back(
     if get_str(account, "uid").as_deref() != Some(snapshot.uid.as_str()) {
         return false;
     }
+    if enterprise_id_of(account).unwrap_or_default()
+        != snapshot.enterprise_id.as_deref().unwrap_or("")
+    {
+        return false;
+    }
     match previous_access_token {
         Some(previous) => snapshot.access_token == *previous,
         None => snapshot.access_token.is_null(),
@@ -380,16 +415,16 @@ fn should_write_back(
 }
 
 /// 把刷新后的新 token 写回官方认证文件（best-effort，失败不影响账号库）。
+///
+/// 比对与写入在 App 锁内原子完成：若客户端在刷新期间抢先续期，这里会放弃写回。
 fn write_back_to_auth_file(account: &Value, previous_access_token: Option<&Value>) -> bool {
     let variant = variant_of(account);
-    let Some(snapshot) = auth_file::credential_snapshot(variant) else {
-        return false;
-    };
-    if !should_write_back(account, &snapshot, previous_access_token) {
-        return false;
-    }
-    match auth_file::write_account_to_auth_file(account, variant) {
-        Ok(()) => true,
+    match auth_file::write_account_to_auth_file_if_same_generation(
+        account,
+        variant,
+        previous_access_token,
+    ) {
+        Ok(written) => written,
         Err(error) => {
             eprintln!("[refresh] 新 token 写回认证文件失败：{error}");
             false
@@ -404,9 +439,11 @@ fn write_back_to_auth_file(account: &Value, previous_access_token: Option<&Value
 /// 单账号刷新锁的持有状态。
 enum RefreshLock {
     Held(FileLock),
-    /// 无法建立互斥（锁目录不可写等）：退化为无锁执行，别把账号永久卡死。
-    Degraded,
-    /// 另一个进程持有锁且等待超时。
+    /// 另一个进程持有锁、等待超时，或锁本身不可用。
+    ///
+    /// 对齐 Magpie 插件 `inLock`（0.2.81）：拿不到锁时本次不续期，旧 access token
+    /// 继续用，等下一轮再试；绝不等价于「无锁继续刷新」——两个进程同时花掉同一枚
+    /// refresh token 会触发 12153 并把整条登录链吊销。
     Busy,
 }
 
@@ -442,8 +479,8 @@ async fn acquire_refresh_lock(account_id: Option<&str>) -> RefreshLock {
                 tokio::time::sleep(REFRESH_LOCK_POLL).await;
             }
             Err(LockError::Unavailable(reason)) => {
-                eprintln!("[refresh] 刷新锁不可用（{reason}），本次不串行化续期");
-                return RefreshLock::Degraded;
+                eprintln!("[refresh] 刷新锁不可用（{reason}），本次不续期");
+                return RefreshLock::Busy;
             }
         }
     }
@@ -458,9 +495,8 @@ pub async fn refresh_account_token_with_outcome(account: Value) -> (Value, Refre
     let account_id = get_str(&account, "id").or_else(|| get_str(&account, "uid"));
     let _lock = match acquire_refresh_lock(account_id.as_deref()).await {
         RefreshLock::Held(lock) => Some(lock),
-        RefreshLock::Degraded => None,
         RefreshLock::Busy => {
-            // 另一个进程正在续期：这次不能用同一枚 refresh token，读回它落盘的结果。
+            // 另一个进程正在续期（或锁不可用）：这次不能用同一枚 refresh token，读回它落盘的结果。
             let latest = account_id
                 .as_deref()
                 .and_then(find_account)
@@ -470,10 +506,12 @@ pub async fn refresh_account_token_with_outcome(account: Value) -> (Value, Refre
     };
 
     // 拿锁后以账号库里的最新记录为准：等待锁期间别的调用可能已经刷过。
-    let mut current = account_id
-        .as_deref()
-        .and_then(find_account)
-        .unwrap_or_else(|| account.clone());
+    let mut current = match account_id.as_deref().and_then(find_account) {
+        Some(found) => found,
+        // 有身份但读不到记录（账号被并发删除 / 账号库暂时不可读）：不拿旧快照去花 refresh token。
+        None if account_id.is_some() => return (account, RefreshOutcome::LockBusy),
+        None => account.clone(),
+    };
     if !same_generation(&current, &account) {
         return (current, RefreshOutcome::AlreadyFresh);
     }
@@ -481,6 +519,11 @@ pub async fn refresh_account_token_with_outcome(account: Value) -> (Value, Refre
         AuthFilePlan::Adopt => return (current, RefreshOutcome::AlreadyFresh),
         AuthFilePlan::AppOwned => return (current, RefreshOutcome::AppOwned),
         AuthFilePlan::Ignore => {}
+    }
+    // 账号库里的最新一代由官方客户端持有（加密信封）：明文 refresh token 已被客户端
+    // 轮转消费，本进程不能再去刷新。
+    if client_owned(&current) {
+        return (current, RefreshOutcome::AppOwned);
     }
 
     let previous_access_token = current.get("access_token").cloned();
@@ -580,6 +623,10 @@ pub async fn refresh_account_token(account: Value) -> Value {
 
 /// 惰性刷新：expiresAt 缺失或剩余 < lazy_refresh_hours 则刷新。返回最新账号。
 pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
+    // 客户端持有的加密信封一代不在这里消费明文 refresh token。
+    if client_owned(&account) {
+        return account;
+    }
     // 已经在失败退避窗口里：这次不发请求，旧 token 继续用。
     if backoff_active(&account) {
         return account;
@@ -669,6 +716,14 @@ pub async fn run_keepalive_cycle() -> Value {
                 None => true,
             };
         if !stale {
+            continue;
+        }
+        // 官方客户端持有最新一代（client_auth 信封）：保活不碰它的明文 refresh token。
+        if client_owned(&acc) {
+            results.push(json!({
+                "email": account_display_name(&acc),
+                "status": RefreshOutcome::AppOwned.as_str(),
+            }));
             continue;
         }
         if plain_refresh_token(&acc).is_none() {
@@ -763,9 +818,36 @@ mod tests {
                 headers.get("X-Refresh-Token").map(String::as_str),
                 Some("rt-value")
             );
+            // 刷新不带过期的 Authorization / X-User-Id（对齐插件 spend()；带上过期 Bearer
+            // 会被网关先按 401 拒绝，导致误判登录态）。
+            assert!(
+                !headers.contains_key("Authorization"),
+                "刷新请求不应带 Authorization"
+            );
+            assert!(
+                !headers.contains_key("X-User-Id"),
+                "刷新请求不应带 X-User-Id"
+            );
             // 刷新不带 platform 查询参数/头：官方刷新同样不带（research §2 已推翻旧假设）。
             assert!(!headers.contains_key("platform"));
         }
+        // X-Domain 缺省回落档位接口域；企业账号带企业头。
+        let ai = json!({"uid": "u-ai", "variant": "ai"});
+        let headers = refresh_headers(&ai, "rt");
+        assert_eq!(
+            headers.get("X-Domain").map(String::as_str),
+            Some("www.workbuddy.ai")
+        );
+        let enterprise = json!({"uid": "u-ent", "variant": "cn", "enterpriseId": "ent-1"});
+        let headers = refresh_headers(&enterprise, "rt");
+        assert_eq!(
+            headers.get("X-Enterprise-Id").map(String::as_str),
+            Some("ent-1")
+        );
+        assert_eq!(
+            headers.get("X-Tenant-Id").map(String::as_str),
+            Some("ent-1")
+        );
     }
 
     /// 只有服务端明确拒绝才允许判定掉登录：网络错误与限流不能被当成凭据失效。
@@ -776,9 +858,17 @@ mod tests {
             12153,
             "12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)"
         ));
-        assert!(is_definitive_rejection(401, "unauthorized"));
+        assert!(is_definitive_rejection(12153, "refresh token revoked"));
         assert!(is_definitive_rejection(400, "invalid_grant"));
-        assert!(is_definitive_rejection(10000, "10000:token format error"));
+        assert!(is_definitive_rejection(
+            401,
+            "refresh token failed: refresh token revoked"
+        ));
+        // 裸 401（网关前门拒绝）、invalid_token、格式错误都不是「登录态消失」：
+        // Magpie signInGone 只认 12153 / invalid_grant / 401+refresh token revoked。
+        assert!(!is_definitive_rejection(401, "unauthorized"));
+        assert!(!is_definitive_rejection(400, "invalid_token"));
+        assert!(!is_definitive_rejection(10000, "10000:token format error"));
         // 瞬时失败：断网、网关错误、限流、空响应。
         assert!(!is_definitive_rejection(
             -1,
@@ -788,6 +878,24 @@ mod tests {
         assert!(!is_definitive_rejection(502, "<html>bad gateway</html>"));
         assert!(!is_definitive_rejection(429, "too many requests"));
         assert!(!is_definitive_rejection(0, ""));
+    }
+
+    /// 客户端持有最新一代（client_auth 信封）的账号不得再拿明文 refresh token 去刷新。
+    #[test]
+    fn client_owned_accounts_are_never_refreshed() {
+        let owned = json!({
+            "uid": "u-1",
+            "access_token": "old-at",
+            "refresh_token": "old-rt",
+            "client_auth": {
+                "accessToken": {"$wbEncrypted": 1, "envelope": "enc-at"},
+                "refreshToken": {"$wbEncrypted": 1, "envelope": "enc-rt"},
+            }
+        });
+        assert!(client_owned(&owned));
+        assert!(!client_owned(&json!({"uid": "u-2", "refresh_token": "rt"})));
+        assert!(!client_owned(&json!({"uid": "u-3", "client_auth": null})));
+        assert!(!client_owned(&json!({"uid": "u-4", "client_auth": "bad"})));
     }
 
     /// 退避按 1 分钟起翻倍并封顶，避免瞬时失败后要么立刻重试、要么永久放弃。
@@ -824,6 +932,7 @@ mod tests {
         });
         let plain_newer = AuthCredentialSnapshot {
             uid: "u-1".to_string(),
+            enterprise_id: None,
             access_token: json!("at-file"),
             refresh_token: json!("rt-file"),
             expires_at: Some(2_000_000_000_000),
@@ -888,6 +997,7 @@ mod tests {
         let account = json!({"uid": "u-1", "access_token": "at-new", "refresh_token": "rt-new"});
         let snapshot = AuthCredentialSnapshot {
             uid: "u-1".to_string(),
+            enterprise_id: None,
             access_token: json!("at-old"),
             refresh_token: json!("rt-old"),
             expires_at: None,

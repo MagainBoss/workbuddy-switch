@@ -314,12 +314,14 @@ impl WbVariant {
     ///
     /// WorkBuddy 5.13 起客户端把登录态从 `.../CodeBuddyExtension/Data/Public/auth`
     /// 迁到 `<数据根>/auth`（CN 5.13.0 实证），在新目录留下 `.migrated` 标记，此后
-    /// **不再读旧位置**。这里按「新位置已有登录文件 / 退出标记 / 迁移标记 → 新位置；
-    /// 否则旧位置」解析，让 5.12 及更早客户端继续可用；每次现查，升级客户端无需重启。
+    /// **不再读旧位置**。国际版 5.12.5 的 daemon 仍通过 `FilePathService.sharedDataPath`
+    /// 读写 `CodeBuddyExtension/Data/Public/auth`，不会迁移到 `.workbuddy-ai/auth`；
+    /// 因此 AI 档位只有在出现 `.migrated` 标记后才切到新位置，散落在新目录的残留文件
+    ///（旧版本本工具误写、或其它工具生成）不能遮住旧位置的真实登录态。
     pub fn auth_file_path(self) -> PathBuf {
         let modern = self.auth_file_path_modern();
         let legacy = self.auth_file_path_legacy();
-        resolve_active_auth_file_path(&modern, &legacy)
+        resolve_active_auth_file_path_for(self, &modern, &legacy)
     }
 
     /// 5.13+ 的登录态文件：`<数据根>/auth/<文件名>`（与客户端 `resolveAuthStorageDirectory` 一致）。
@@ -343,12 +345,17 @@ impl WbVariant {
 
     /// 切换写回的目标文件集合（不含备份）。
     ///
-    /// - 已迁到新位置 → 只写新位置（旧位置客户端已不读）；
-    /// - 只有旧位置有登录态 → 只写旧位置（兼容 5.12 及更早，行为与改造前一致）；
-    /// - 两处都没有（从未登录 / 全新安装）→ 新旧都写：客户端版本未知时两边都覆盖到，
-    ///   客户端只会读它认的那一份。
+    /// - 客户端已留下 `.migrated` 标记 → 只写新位置；
+    /// - 国际版尚无迁移标记 → 只写旧位置（AI 5.12.5 的 daemon 固定读旧位置，
+    ///   写新位置会让用户看到「切换成功但账号未变」）；
+    /// - 国内版已迁到新位置 → 只写新位置；只有旧位置有登录态 → 只写旧位置；
+    /// - 国内版两处都没有（从未登录 / 全新安装）→ 新旧都写，客户端只会读它认的那一份。
     pub fn auth_file_write_targets(self) -> Vec<PathBuf> {
-        auth_file_write_targets_for(&self.auth_file_path_modern(), &self.auth_file_path_legacy())
+        auth_file_write_targets_for_variant(
+            self,
+            &self.auth_file_path_modern(),
+            &self.auth_file_path_legacy(),
+        )
     }
 
     /// 登录态文件名。
@@ -513,17 +520,50 @@ pub fn auth_path_is_modern(modern_path: &Path) -> bool {
         || auth_migrated_marker_path(modern_path).exists()
 }
 
-/// 解析当前生效的认证文件：客户端已迁到新位置则用新位置，否则回落旧位置。
-pub fn resolve_active_auth_file_path(modern_path: &Path, legacy_path: &Path) -> PathBuf {
-    if auth_path_is_modern(modern_path) {
+/// 解析当前生效的认证文件：按档位判定客户端是否已迁到新位置，否则回落旧位置。
+///
+/// 共同规则：`.migrated` 迁移标记存在 → 新位置（客户端已明确迁移，旧位置只剩陈迹）。
+/// 国内版 5.13+ 还会按新位置是否已有登录文件 / 退出标记切换；国际版 5.12.5 的
+/// daemon 固定使用旧位置，**不**因为新位置有残留 `.info` 就切换，避免切到客户端
+/// 根本不读的文件上。
+pub fn resolve_active_auth_file_path_for(
+    variant: WbVariant,
+    modern_path: &Path,
+    legacy_path: &Path,
+) -> PathBuf {
+    if auth_path_is_modern_for(variant, modern_path) {
         modern_path.to_path_buf()
     } else {
         legacy_path.to_path_buf()
     }
 }
 
+/// 档位感知的「客户端正在使用新位置」判定。
+pub fn auth_path_is_modern_for(variant: WbVariant, modern_path: &Path) -> bool {
+    if auth_migrated_marker_path(modern_path).exists() {
+        return true;
+    }
+    match variant {
+        WbVariant::Cn => auth_path_is_modern(modern_path),
+        // 国际版 5.12.5 未启用 `<数据根>/auth` 迁移；新目录里的残留文件不算客户端状态。
+        WbVariant::Ai => false,
+    }
+}
+
 /// 切换写回的目标集合（口径见 [`WbVariant::auth_file_write_targets`]）。
-pub fn auth_file_write_targets_for(modern_path: &Path, legacy_path: &Path) -> Vec<PathBuf> {
+pub fn auth_file_write_targets_for_variant(
+    variant: WbVariant,
+    modern_path: &Path,
+    legacy_path: &Path,
+) -> Vec<PathBuf> {
+    if auth_migrated_marker_path(modern_path).exists() {
+        return vec![modern_path.to_path_buf()];
+    }
+    if variant == WbVariant::Ai {
+        // 国际版 5.12.5 只读旧位置；不要凭空写现代位置（残留的现代文件反而会误导
+        // 旧版本本工具或其它工具判定生效路径）。
+        return vec![legacy_path.to_path_buf()];
+    }
     if auth_path_is_modern(modern_path) {
         vec![modern_path.to_path_buf()]
     } else if legacy_path.is_file() || auth_logout_marker_path(legacy_path).exists() {
@@ -689,46 +729,58 @@ mod tests {
         let legacy = legacy_dir.join("workbuddy-desktop.info");
 
         // 两处都没有状态：写目标两份都覆盖（客户端版本未知），读仍认旧位置。
-        assert_eq!(resolve_active_auth_file_path(&modern, &legacy), legacy);
         assert_eq!(
-            auth_file_write_targets_for(&modern, &legacy),
+            resolve_active_auth_file_path_for(WbVariant::Cn, &modern, &legacy),
+            legacy
+        );
+        assert_eq!(
+            auth_file_write_targets_for_variant(WbVariant::Cn, &modern, &legacy),
             vec![modern.clone(), legacy.clone()]
         );
 
         // 只有旧位置有登录文件：保持 5.12 行为，只写旧位置。
         std::fs::write(&legacy, b"{}").unwrap();
-        assert_eq!(resolve_active_auth_file_path(&modern, &legacy), legacy);
         assert_eq!(
-            auth_file_write_targets_for(&modern, &legacy),
+            resolve_active_auth_file_path_for(WbVariant::Cn, &modern, &legacy),
+            legacy
+        );
+        assert_eq!(
+            auth_file_write_targets_for_variant(WbVariant::Cn, &modern, &legacy),
             vec![legacy.clone()]
         );
 
         // 旧位置只有退出标记（5.12 用户主动登出）：仍认旧位置，不能凭空建新位置文件。
         std::fs::remove_file(&legacy).unwrap();
         std::fs::write(auth_logout_marker_path(&legacy), "logged-out").unwrap();
-        assert_eq!(resolve_active_auth_file_path(&modern, &legacy), legacy);
         assert_eq!(
-            auth_file_write_targets_for(&modern, &legacy),
+            resolve_active_auth_file_path_for(WbVariant::Cn, &modern, &legacy),
+            legacy
+        );
+        assert_eq!(
+            auth_file_write_targets_for_variant(WbVariant::Cn, &modern, &legacy),
             vec![legacy.clone()]
         );
         std::fs::remove_file(auth_logout_marker_path(&legacy)).unwrap();
 
         // 新目录存在但没有任何客户端状态（空目录）：不得遮住旧位置。
-        assert_eq!(resolve_active_auth_file_path(&modern, &legacy), legacy);
         assert_eq!(
-            auth_file_write_targets_for(&modern, &legacy),
+            resolve_active_auth_file_path_for(WbVariant::Cn, &modern, &legacy),
+            legacy
+        );
+        assert_eq!(
+            auth_file_write_targets_for_variant(WbVariant::Cn, &modern, &legacy),
             vec![modern.clone(), legacy.clone()]
         );
 
         // 5.13 迁移标记（仅标记，尚未写入登录文件）：按新位置处理。
         std::fs::write(auth_migrated_marker_path(&modern), "{}").unwrap();
         assert_eq!(
-            resolve_active_auth_file_path(&modern, &legacy),
+            resolve_active_auth_file_path_for(WbVariant::Cn, &modern, &legacy),
             modern,
             "迁移标记说明客户端已是 5.13+，应读写新位置"
         );
         assert_eq!(
-            auth_file_write_targets_for(&modern, &legacy),
+            auth_file_write_targets_for_variant(WbVariant::Cn, &modern, &legacy),
             vec![modern.clone()]
         );
         assert_eq!(
@@ -740,24 +792,84 @@ mod tests {
         // 新位置有退出标记（5.13 用户主动登出）：也只认新位置。
         std::fs::remove_file(auth_migrated_marker_path(&modern)).unwrap();
         std::fs::write(auth_logout_marker_path(&modern), "logged-out").unwrap();
-        assert_eq!(resolve_active_auth_file_path(&modern, &legacy), modern);
         assert_eq!(
-            auth_file_write_targets_for(&modern, &legacy),
+            resolve_active_auth_file_path_for(WbVariant::Cn, &modern, &legacy),
+            modern
+        );
+        assert_eq!(
+            auth_file_write_targets_for_variant(WbVariant::Cn, &modern, &legacy),
             vec![modern.clone()]
         );
         std::fs::remove_file(auth_logout_marker_path(&modern)).unwrap();
 
         // 新位置有登录文件：正常迁移后的日常状态。
         std::fs::write(&modern, b"{}").unwrap();
-        assert_eq!(resolve_active_auth_file_path(&modern, &legacy), modern);
         assert_eq!(
-            auth_file_write_targets_for(&modern, &legacy),
+            resolve_active_auth_file_path_for(WbVariant::Cn, &modern, &legacy),
+            modern
+        );
+        assert_eq!(
+            auth_file_write_targets_for_variant(WbVariant::Cn, &modern, &legacy),
             vec![modern.clone()]
         );
         assert_eq!(
             auth_logout_marker_path(&modern),
             modern_dir.join("workbuddy-desktop.info.logged-out"),
             "退出标记名是完整文件名追加 .logged-out"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 国际版 5.12.5 的 daemon 仍读写旧位置；新目录里的残留 `.info`（旧版本本工具误写）
+    /// 不得遮住旧位置的真实登录态，也不能把切换写回导向新位置。
+    #[test]
+    fn ai_ignores_stray_modern_file_without_migrated_marker() {
+        let root = std::env::temp_dir().join(format!(
+            "wb-switch-variant-ai-auth-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let modern_dir = root.join(".workbuddy-ai").join("auth");
+        let legacy_dir = root.join("CodeBuddyExtension").join("auth");
+        std::fs::create_dir_all(&modern_dir).unwrap();
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let modern = modern_dir.join("workbuddy-desktop-ai.info");
+        let legacy = legacy_dir.join("workbuddy-desktop-ai.info");
+
+        // 旧位置真实存在 + 新位置残留文件，无 .migrated：读写都必须留在旧位置。
+        std::fs::write(&legacy, b"{\"account\":{\"uid\":\"ai-legacy\"}}").unwrap();
+        std::fs::write(&modern, b"{\"account\":{\"uid\":\"ai-stray\"}}").unwrap();
+        assert_eq!(
+            resolve_active_auth_file_path_for(WbVariant::Ai, &modern, &legacy),
+            legacy,
+            "AI 5.12.5 只读旧位置，残留的现代文件不能遮住它"
+        );
+        assert_eq!(
+            auth_file_write_targets_for_variant(WbVariant::Ai, &modern, &legacy),
+            vec![legacy.clone()],
+            "AI 切换只写旧位置，不能继续写客户端不读的现代文件"
+        );
+
+        // 旧位置不存在时，AI 仍以旧位置为读写目标（客户端固定读旧位置）。
+        std::fs::remove_file(&legacy).unwrap();
+        assert_eq!(
+            resolve_active_auth_file_path_for(WbVariant::Ai, &modern, &legacy),
+            legacy
+        );
+        assert_eq!(
+            auth_file_write_targets_for_variant(WbVariant::Ai, &modern, &legacy),
+            vec![legacy.clone()]
+        );
+
+        // 未来国际版 5.13+ 留下迁移标记后，切到新位置并只写新位置。
+        std::fs::write(auth_migrated_marker_path(&modern), "{}").unwrap();
+        assert_eq!(
+            resolve_active_auth_file_path_for(WbVariant::Ai, &modern, &legacy),
+            modern
+        );
+        assert_eq!(
+            auth_file_write_targets_for_variant(WbVariant::Ai, &modern, &legacy),
+            vec![modern.clone()]
         );
 
         let _ = std::fs::remove_dir_all(&root);

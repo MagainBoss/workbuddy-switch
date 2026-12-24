@@ -79,17 +79,17 @@ enum MergeOutcome {
 
 /// 纯函数：把一条导入记录合并进账号列表。
 ///
-/// 按 uid 去重：同 uid 覆盖（保留导入记录原样）；uid 缺失或无法匹配则追加。
-/// 凭据判定与采集口径一致（`account::secret_value`）：非空明文串或
+/// 按「档位 + uid + 企业 ID」去重：同身份覆盖（保留导入记录原样）；uid 缺失或无法
+/// 匹配则追加。凭据判定与采集口径一致（`account::secret_value`）：非空明文串或
 /// `$wbEncrypted` 加密信封均可入库，缺失 / 空串 / 普通对象跳过。
 fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome {
     if account::secret_value(item, "access_token").is_none() {
         return MergeOutcome::Skipped;
     }
-    if let Some(uid) = account::get_str(item, "uid").as_deref() {
+    if account::get_str(item, "uid").is_some() {
         if let Some(existing) = accounts
             .iter_mut()
-            .find(|a| account::get_str(a, "uid").as_deref() == Some(uid))
+            .find(|a| account::same_account_identity(a, item))
         {
             let mut replaced = item.clone();
             // 本地展示字段（备注 / 显示选择）：备份未携带时保留本地值；
@@ -296,6 +296,24 @@ mod tests {
         assert_eq!(accounts[0]["id"], "imported", "覆盖保留导入记录原样");
         assert_eq!(accounts[0]["nickname"], "新名称");
         assert_eq!(accounts[0]["access_token"], "tok-new");
+    }
+
+    #[test]
+    fn merge_keeps_same_uid_personal_and_enterprise_apart() {
+        let mut accounts = vec![json!({
+            "id": "personal",
+            "uid": "u1",
+            "variant": "cn",
+            "enterpriseId": null,
+            "access_token": "tok-personal",
+        })];
+        let text = r#"[{ "id": "team", "uid": "u1", "variant": "cn", "enterpriseId": "ent-1", "enterpriseName": "团队", "access_token": "tok-team" }]"#;
+        let result = merge_import_records(&mut accounts, text, &[0]).unwrap();
+        assert_eq!(result.imported, 1);
+        assert_eq!(result.overwritten, 0);
+        assert_eq!(accounts.len(), 2, "同 uid 的企业版不应覆盖个人版记录");
+        assert_eq!(accounts[0]["access_token"], "tok-personal");
+        assert_eq!(accounts[1]["access_token"], "tok-team");
     }
 
     #[test]

@@ -389,11 +389,14 @@ fn entry_is_ours(entry: &Value, marker: &str, legacy_markers: &[String]) -> bool
 }
 
 /// 配置里是否已注册本工具的 hook（脚本存在性由调用方另外判定）。
+///
+/// 要求 `HOOK_EVENTS` 中每个事件都命中：只删掉其中一个事件时也必须判为未注册，
+/// 让该来源回退日志扫描，并由自动补装在下次启动补齐缺失事件。
 fn config_has_marker(root: &Value, marker: &str) -> bool {
     root.get("hooks")
         .and_then(Value::as_object)
         .is_some_and(|hooks| {
-            HOOK_EVENTS.iter().any(|event| {
+            HOOK_EVENTS.iter().all(|event| {
                 hooks
                     .get(*event)
                     .and_then(Value::as_array)

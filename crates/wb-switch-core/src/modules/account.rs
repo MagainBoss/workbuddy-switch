@@ -221,6 +221,19 @@ pub fn enterprise_id_of(account: &Value) -> Option<String> {
     get_str(account, "enterpriseId").or_else(|| get_str(account, "enterprise_id"))
 }
 
+/// 两个账号记录是否指同一个登录身份：档位 + uid + 企业 ID。
+///
+/// 同一 uid 可以同时属于个人版与企业版（Magpie `sameAccount` 同口径），仅按 uid
+/// 匹配会让企业版登录覆盖个人版记录，或在切换时串用对方的凭据。
+pub fn same_account_identity(left: &Value, right: &Value) -> bool {
+    let Some(left_uid) = get_str(left, "uid") else {
+        return false;
+    };
+    left_uid == get_str(right, "uid").unwrap_or_default()
+        && variant_of(left) == variant_of(right)
+        && enterprise_id_of(left).unwrap_or_default() == enterprise_id_of(right).unwrap_or_default()
+}
+
 /// 是否企业版账号：有企业 ID 直接命中；历史备份可能只带
 /// `type ∈ {ultimate, exclusive}` 而缺 ID（对齐 WorkDaddy 兜底判定），
 /// 这类账号仍需走企业分流，取数前补拉企业 ID。
@@ -262,14 +275,23 @@ fn identity_email(account: &Value) -> Option<String> {
 /// 命中已有身份时保留本地 id，避免调用方持有的账号引用失效。
 pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value) -> Value {
     let collected_uid = get_str(&collected, "uid");
+    let collected_variant = get_str(&collected, "variant").map(|raw| WbVariant::parse(Some(&raw)));
+    let collected_enterprise = enterprise_id_of(&collected).unwrap_or_default();
     let collected_email = identity_email(&collected);
     let matches_identity = |existing: &Value| {
         if let Some(uid) = collected_uid.as_deref() {
-            return get_str(existing, "uid").as_deref() == Some(uid);
+            return get_str(existing, "uid").as_deref() == Some(uid)
+                && collected_variant
+                    .map(|variant| variant_of(existing) == variant)
+                    .unwrap_or(true)
+                && enterprise_id_of(existing).unwrap_or_default() == collected_enterprise;
         }
-        collected_email
-            .as_deref()
-            .is_some_and(|email| identity_email(existing).as_deref() == Some(email))
+        collected_email.as_deref().is_some_and(|email| {
+            identity_email(existing).as_deref() == Some(email)
+                && collected_variant
+                    .map(|variant| variant_of(existing) == variant)
+                    .unwrap_or(true)
+        })
     };
 
     let matching_indexes: Vec<usize> = accounts
@@ -439,13 +461,17 @@ fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
             .iter()
             .position(|a| get_str(a, "id").as_deref() == Some(id))
     });
+    let updated_variant = variant_of(updated);
+    let updated_enterprise = enterprise_id_of(updated).unwrap_or_default();
     let uid_matched_index = id_matched_index
         .is_none()
         .then(|| {
             uid.as_deref().and_then(|uid| {
-                accounts
-                    .iter()
-                    .position(|a| get_str(a, "uid").as_deref() == Some(uid))
+                accounts.iter().position(|a| {
+                    get_str(a, "uid").as_deref() == Some(uid)
+                        && variant_of(a) == updated_variant
+                        && enterprise_id_of(a).unwrap_or_default() == updated_enterprise
+                })
             })
         })
         .flatten();
@@ -1295,6 +1321,48 @@ mod tests {
         upsert_account_in(&mut accounts, &refreshed);
         assert_eq!(accounts[0]["note"], "工作号");
         assert_eq!(accounts[0]["displayField"], "phone");
+    }
+
+    /// 同 uid 的个人版与企业版是两个登录身份：采集合并不能互相覆盖。
+    #[test]
+    fn collected_upsert_keeps_same_uid_personal_and_enterprise_apart() {
+        let mut accounts = vec![json!({
+            "id": "personal",
+            "uid": "uid-1",
+            "variant": "cn",
+            "enterpriseId": null,
+            "access_token": "tok-personal",
+            "createdAt": 1000,
+        })];
+        let collected = json!({
+            "id": "team",
+            "uid": "uid-1",
+            "variant": "cn",
+            "enterpriseId": "ent-1",
+            "enterpriseName": "团队",
+            "access_token": "tok-team",
+            "createdAt": 2000,
+        });
+        let saved = upsert_collected_account(&mut accounts, collected);
+        assert_eq!(saved["id"], "team");
+        assert_eq!(accounts.len(), 2, "企业版登录应新增而不是覆盖个人版");
+        assert_eq!(accounts[0]["id"], "personal");
+        assert_eq!(accounts[1]["enterpriseId"], "ent-1");
+        assert!(!same_account_identity(&accounts[0], &accounts[1]));
+
+        // 同 uid + 同企业身份才覆盖。
+        let collected_same = json!({
+            "id": "team-2",
+            "uid": "uid-1",
+            "variant": "cn",
+            "enterpriseId": "ent-1",
+            "access_token": "tok-team-new",
+            "createdAt": 3000,
+        });
+        let saved = upsert_collected_account(&mut accounts, collected_same);
+        assert_eq!(saved["id"], "team", "同身份覆盖保留本地条目 id");
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[1]["access_token"], "tok-team-new");
     }
 }
 

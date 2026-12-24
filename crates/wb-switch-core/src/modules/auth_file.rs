@@ -8,7 +8,9 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::modules::account::{get_str, load_accounts, secret_value, upsert_account, variant_of};
+use crate::modules::account::{
+    enterprise_id_of, get_str, load_accounts, secret_value, upsert_account, variant_of,
+};
 use crate::modules::config::{
     atomic_write_with_default_mode, backup_dir, norm_ts, now_ms, utc_iso,
 };
@@ -130,6 +132,8 @@ pub fn read_auth_file_at(path: &Path) -> Option<Value> {
 #[derive(Debug, Clone)]
 pub struct AuthCredentialSnapshot {
     pub uid: String,
+    /// 企业账号 ID（个人版为空）。同一 uid 可以同时有个人版与企业版登录，匹配时不能只看 uid。
+    pub enterprise_id: Option<String>,
     pub access_token: Value,
     pub refresh_token: Value,
     pub expires_at: Option<i64>,
@@ -151,8 +155,12 @@ pub fn credential_snapshot_at(path: &Path) -> Option<AuthCredentialSnapshot> {
     let account = root.get("account")?;
     let uid = get_str(account, "uid").or_else(|| get_str(account, "id"))?;
     let auth = root.get("auth").cloned().unwrap_or_else(|| json!({}));
+    let enterprise_id = get_str(account, "enterpriseId")
+        .or_else(|| get_str(account, "enterprise_id"))
+        .or_else(|| root.get("profile_raw").and_then(enterprise_id_of));
     Some(AuthCredentialSnapshot {
         uid,
+        enterprise_id,
         access_token: auth.get("accessToken").cloned().unwrap_or(Value::Null),
         refresh_token: auth.get("refreshToken").cloned().unwrap_or(Value::Null),
         expires_at: norm_ts(auth.get("expiresAt").or_else(|| root.get("expiresAt"))),
@@ -186,9 +194,19 @@ fn apply_snapshot_to_account(account: &mut Value, snapshot: &AuthCredentialSnaps
     if get_str(account, "uid").as_deref() != Some(snapshot.uid.as_str()) {
         return false;
     }
+    // 个人版与企业版可以共享 uid：认证文件带了企业 ID 时必须一致才能覆盖。
+    // 文件没带企业 ID（个人版 / 旧格式）时由调用方按唯一候选定位，不再重复拦截。
+    if let Some(snap_enterprise) = snapshot.enterprise_id.as_deref() {
+        if snap_enterprise != enterprise_id_of(account).unwrap_or_default() {
+            return false;
+        }
+    }
     let file_ts = snapshot.refreshed_at.unwrap_or(0);
-    let store_ts = norm_ts(account.get("refreshedAt")).unwrap_or(0);
-    if file_ts > 0 && store_ts > 0 && file_ts < store_ts {
+    let store_ts = norm_ts(account.get("refreshedAt"))
+        .or_else(|| norm_ts(account.get("createdAt")))
+        .unwrap_or(0);
+    // 账号库里的新一代（刚扫码登录 / 刚导入）比认证文件里的旧一代更新时，不接受旧值。
+    if store_ts > 0 && file_ts < store_ts {
         return false;
     }
     let plain_access = snapshot
@@ -253,11 +271,25 @@ fn capture_credentials_at(path: &Path, variant: WbVariant) -> Option<Value> {
     if snapshot.logged_out || snapshot.uid.trim().is_empty() {
         return None;
     }
-    // 按「uid + 档位」定位：两个档位可能各有同 uid 的企业 / 个人记录，按 uid 单查会串档。
-    let accounts = load_accounts();
-    let mut account = accounts.into_iter().find(|acc| {
-        variant_of(acc) == variant && get_str(acc, "uid").as_deref() == Some(snapshot.uid.as_str())
-    })?;
+    // 按「档位 + uid + 企业 ID」定位：两个档位、个人 / 企业记录可能共享 uid，
+    // 只按 uid 查找会串档并覆盖错账号的凭据。
+    let snapshot_enterprise = snapshot.enterprise_id.clone().unwrap_or_default();
+    let mut candidates: Vec<Value> = load_accounts()
+        .into_iter()
+        .filter(|acc| {
+            variant_of(acc) == variant
+                && get_str(acc, "uid").as_deref() == Some(snapshot.uid.as_str())
+        })
+        .collect();
+    let exact = candidates
+        .iter()
+        .position(|acc| enterprise_id_of(acc).unwrap_or_default() == snapshot_enterprise);
+    let mut account = match exact {
+        Some(index) => candidates.swap_remove(index),
+        // 旧认证文件可能没写 enterpriseId：只有唯一候选时按它处理，多个候选时保守跳过。
+        None if snapshot.enterprise_id.is_none() && candidates.len() == 1 => candidates.remove(0),
+        None => return None,
+    };
     if !apply_snapshot_to_account(&mut account, &snapshot) {
         return None;
     }
@@ -303,6 +335,20 @@ pub fn build_account_obj(acc: &Value) -> Value {
         "nickname".to_string(),
         acc.get("nickname").cloned().unwrap_or_else(|| json!("")),
     );
+    // 企业身份来自账号记录解析出的顶层字段（profile_raw 可能缺），写回时补上，
+    // 避免企业账号切回后变成个人账号。
+    if !obj.contains_key("enterpriseId") && !obj.contains_key("enterprise_id") {
+        if let Some(enterprise_id) = enterprise_id_of(acc) {
+            obj.insert("enterpriseId".to_string(), json!(enterprise_id));
+        }
+    }
+    if !obj.contains_key("enterpriseName") && !obj.contains_key("enterprise_name") {
+        if let Some(enterprise_name) =
+            get_str(acc, "enterpriseName").or_else(|| get_str(acc, "enterprise_name"))
+        {
+            obj.insert("enterpriseName".to_string(), json!(enterprise_name));
+        }
+    }
     setdefault(&mut obj, "type", json!("personal"));
     setdefault(&mut obj, "accountType", json!(""));
     setdefault(&mut obj, "idp", json!(""));
@@ -409,23 +455,46 @@ pub fn build_auth_obj(acc: &Value) -> Value {
                 obj.insert(to.to_string(), value.clone());
             }
         }
-        if let Some(expires_at) = client.get("expiresAt").and_then(|v| v.as_i64()) {
-            obj.insert("expiresAt".to_string(), json!(expires_at));
-            obj.insert(
-                "expiresIn".to_string(),
-                json!(((expires_at - now) / 1000).max(0)),
-            );
+        // 客户端文件的语义：expiresIn / refreshExpiresIn 是相对 lastRefreshTime 的剩余秒数；
+        // 写回时保留客户端的 lastRefreshTime，并用同一基准计算，否则客户端会以为会话已过期。
+        let client_last_refresh = client
+            .get("lastRefreshTime")
+            .and_then(Value::as_i64)
+            .unwrap_or(now);
+        match client.get("expiresAt").and_then(Value::as_i64) {
+            Some(expires_at) => {
+                obj.insert("expiresAt".to_string(), json!(expires_at));
+                obj.insert(
+                    "expiresIn".to_string(),
+                    json!(((expires_at - client_last_refresh) / 1000).max(0)),
+                );
+            }
+            None => {
+                // 客户端一代缺到期时间：不能沿用账号库旧明文的到期时间。
+                obj.remove("expiresAt");
+                obj.remove("expiresIn");
+            }
         }
-        if let Some(refresh_exp) = client.get("refreshExpiresAt").and_then(|v| v.as_i64()) {
-            obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
-            obj.insert(
-                "refreshExpiresIn".to_string(),
-                json!(((refresh_exp - now) / 1000).max(0)),
-            );
+        match client.get("refreshExpiresAt").and_then(Value::as_i64) {
+            Some(refresh_exp) => {
+                obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
+                obj.insert(
+                    "refreshExpiresIn".to_string(),
+                    json!(((refresh_exp - client_last_refresh) / 1000).max(0)),
+                );
+            }
+            None => {
+                obj.remove("refreshExpiresAt");
+                obj.remove("refreshExpiresIn");
+            }
         }
-        if let Some(ts) = client.get("lastRefreshTime") {
-            obj.insert("lastRefreshTime".to_string(), ts.clone());
-        }
+        obj.insert(
+            "lastRefreshTime".to_string(),
+            client
+                .get("lastRefreshTime")
+                .cloned()
+                .unwrap_or_else(|| json!(now)),
+        );
     }
     Value::Object(obj)
 }
@@ -436,7 +505,36 @@ pub fn build_auth_obj(acc: &Value) -> Value {
 /// 只有旧位置有状态时只写旧位置；两处都没有时新旧两份都写。对照 server.py
 /// `write_account_to_auth_file`。
 pub fn write_account_to_auth_file(acc: &Value, variant: WbVariant) -> Result<(), String> {
-    write_account_to_auth_file_targets(acc, &variant.auth_file_write_targets())
+    let result = write_account_to_auth_file_targets(acc, &variant.auth_file_write_targets());
+    if result.is_ok() {
+        cleanup_stray_modern_auth(variant);
+    }
+    result
+}
+
+/// 清理国际版新位置里没有迁移标记的残留登录文件。
+///
+/// AI 5.12.5 的客户端固定读旧位置；旧版本本工具误写到 `~/.workbuddy-ai/auth` 的
+/// 明文文件不仅客户端不读，还会在未来客户端升级 5.13 执行迁移时被当成「新位置已有
+/// 状态」而跳过从旧位置复制，留下过期一代。下次写入 / 切换时顺手清掉（仅限无
+/// `.migrated` 标记的 AI 档位；有标记说明已是客户端新布局，绝不删除）。
+fn cleanup_stray_modern_auth(variant: WbVariant) {
+    remove_stray_modern_auth_at(
+        variant,
+        &variant.auth_file_path_modern(),
+        &variant.auth_file_path_legacy(),
+    );
+}
+
+fn remove_stray_modern_auth_at(variant: WbVariant, modern: &Path, legacy: &Path) {
+    if variant != WbVariant::Ai || modern == legacy {
+        return;
+    }
+    if crate::modules::variant::auth_migrated_marker_path(modern).exists() {
+        return;
+    }
+    let _ = std::fs::remove_file(modern);
+    let _ = std::fs::remove_file(auth_logout_marker_path(modern));
 }
 
 /// 按给定目标集合写入（一次持锁写完所有目标；任一目标失败即返回错误，不报成功）。
@@ -446,6 +544,47 @@ fn write_account_to_auth_file_targets(acc: &Value, targets: &[PathBuf]) -> Resul
         write_account_to_auth_file_locked(acc, path)?;
     }
     Ok(())
+}
+
+/// 刷新成功后写回：在 App 同款锁内重新读取当前认证文件，确认它仍是我们刚消费掉的
+/// 那一代，再整体写回；返回是否真的写入。
+///
+/// 不能在锁外先查快照再调 `write_account_to_auth_file`：中间客户端若抢先续期并写入
+/// 加密信封，本进程会用明文刷新结果覆盖掉客户端最新一代，直接导致掉登录。
+pub fn write_account_to_auth_file_if_same_generation(
+    acc: &Value,
+    variant: WbVariant,
+    previous_access_token: Option<&Value>,
+) -> Result<bool, String> {
+    let targets = variant.auth_file_write_targets();
+    let _locks = acquire_app_auth_locks(&targets)?;
+    let active = auth_file_path(variant);
+    let Some(snapshot) = credential_snapshot_at(&active) else {
+        return Ok(false);
+    };
+    if snapshot.logged_out {
+        return Ok(false);
+    }
+    if get_str(acc, "uid").as_deref() != Some(snapshot.uid.as_str()) {
+        return Ok(false);
+    }
+    if enterprise_id_of(acc).unwrap_or_default()
+        != snapshot.enterprise_id.clone().unwrap_or_default()
+    {
+        return Ok(false);
+    }
+    let same_generation = match previous_access_token {
+        Some(previous) => &snapshot.access_token == previous,
+        None => snapshot.access_token.is_null(),
+    };
+    if !same_generation {
+        return Ok(false);
+    }
+    for path in &targets {
+        write_account_to_auth_file_locked(acc, path)?;
+    }
+    cleanup_stray_modern_auth(variant);
+    Ok(true)
 }
 
 /// 切换专用：拿锁后先把当前 App 登录态（明文 / 加密信封）收进账号库，再写入目标账号。
@@ -462,15 +601,19 @@ pub fn write_account_to_auth_file_for_switch(
     // 在「捕获 → 写入」之间被刷新流程改写。
     let active = auth_file_path(variant);
     if let Some(updated) = capture_credentials_at(&active, variant) {
-        let same_uid = get_str(&target, "uid").is_some()
-            && get_str(&target, "uid") == get_str(&updated, "uid");
-        if same_uid && variant_of(&updated) == variant {
+        let same_identity = variant_of(&updated) == variant
+            && get_str(&target, "uid").is_some()
+            && get_str(&target, "uid") == get_str(&updated, "uid")
+            && enterprise_id_of(&target).unwrap_or_default()
+                == enterprise_id_of(&updated).unwrap_or_default();
+        if same_identity {
             target = updated;
         }
     }
     for path in &targets {
         write_account_to_auth_file_locked(&target, path)?;
     }
+    cleanup_stray_modern_auth(variant);
     Ok(target)
 }
 
@@ -514,31 +657,73 @@ fn write_account_to_auth_file_locked(acc: &Value, path: &Path) -> Result<(), Str
         .or_else(|| existing.get("accounts").cloned())
         .filter(|v| v.is_array())
         .unwrap_or_else(|| json!([]));
+    let target_uid = get_str(acc, "uid").unwrap_or_default();
+    let target_enterprise = enterprise_id_of(acc).unwrap_or_default();
+    let mut all: Vec<Value> = all_accounts.as_array().cloned().unwrap_or_default();
+    // 同一 uid 的个人版与企业版是不同登录：只在企业身份一致时视为同一条目。
+    let same_target_entry = |entry: &Value| -> bool {
+        let primary = entry
+            .get("uid")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                entry
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("");
+        primary == target_uid && enterprise_id_of(entry).unwrap_or_default() == target_enterprise
+    };
+    // 目标账号在既有文件里已有条目（之前登录过）：用它补全目标 account 缺失的字段
+    //（uin / wecomStatus / loginMethod / 加密的昵称手机号等），避免每次切换都退化字段。
+    let merge_source = all
+        .iter()
+        .find(|entry| same_target_entry(entry))
+        .cloned()
+        .or_else(|| {
+            existing.get("account").and_then(|account| {
+                let uid = get_str(account, "uid").unwrap_or_default();
+                (uid == target_uid
+                    && enterprise_id_of(account).unwrap_or_default() == target_enterprise)
+                    .then(|| account.clone())
+            })
+        });
     let mut account_obj = build_account_obj(acc);
+    if let (Some(map), Some(source)) = (account_obj.as_object_mut(), merge_source.as_ref()) {
+        if let Some(source_map) = source.as_object() {
+            merge_missing_fields(map, source_map);
+        }
+    }
     // 目标账号就是本次要登录的那一个，`lastLogin` 必须为 true。`build_account_obj` 只做
     // setdefault：账号库里 `profile_raw` 带着 `lastLogin: false`（导入时它不是当前账号）
     // 时不会被纠正，客户端按 `lastLogin=true` 找不到当前账号，会停在旧账号。
     if let Some(map) = account_obj.as_object_mut() {
         map.insert("lastLogin".to_string(), json!(true));
     }
-    let auth_obj = build_auth_obj(acc);
+    let mut auth_obj = build_auth_obj(acc);
+    // 当前文件的 auth 就属于目标账号时，保留客户端私有字段（sessionState / 未知字段等）。
+    let existing_is_target = existing
+        .get("account")
+        .and_then(|account| {
+            let uid = get_str(account, "uid")?;
+            Some(
+                uid == target_uid
+                    && enterprise_id_of(account).unwrap_or_default() == target_enterprise,
+            )
+        })
+        .unwrap_or(false);
+    if existing_is_target {
+        if let (Some(auth_map), Some(existing_auth)) = (
+            auth_obj.as_object_mut(),
+            existing.get("auth").and_then(Value::as_object),
+        ) {
+            merge_missing_fields(auth_map, existing_auth);
+        }
+    }
 
-    // 把目标账号并入 allAccounts（去重：按 uid 或 id）
-    let target_uid = get_str(acc, "uid").unwrap_or_default();
-    let mut all: Vec<Value> = all_accounts.as_array().cloned().unwrap_or_default();
-    all.retain(|a| {
-        let primary = a
-            .get("uid")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                a.get("id")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("");
-        primary != target_uid
-    });
+    // 把目标账号并入 allAccounts（同一 uid + 企业身份去重）
+    all.retain(|entry| !same_target_entry(entry));
     // 其余条目一律置 false：客户端按 accounts[] 里 `lastLogin=true` 的条目选当前账号，
     // 旧账号留着 true 会出现「写回成功、客户端仍是旧账号」（5.13 实测口径）。
     for entry in all.iter_mut() {
@@ -622,9 +807,29 @@ fn setdefault(map: &mut Map<String, Value>, key: &str, value: Value) {
     }
 }
 
+/// 把 source 里 target 缺失 / 为 null / 为空串的字段补进 target（不覆盖已有非空值）。
+fn merge_missing_fields(target: &mut Map<String, Value>, source: &Map<String, Value>) {
+    for (key, value) in source {
+        let missing = match target.get(key) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(text)) => text.trim().is_empty(),
+            _ => false,
+        };
+        if missing {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+}
+
 /// 从当前 WorkBuddy 登录态导入账号。对照 server.py `import_from_auth_file`。
+///
+/// 退出标记存在时客户端视为未登录：此时不导入文件里的旧凭据。
 pub fn import_from_auth_file(variant: WbVariant) -> Option<Value> {
-    imported_account_from_root(read_auth_file(variant)?, variant)
+    let path = auth_file_path(variant);
+    if auth_logout_marker_path(&path).exists() {
+        return None;
+    }
+    imported_account_from_root(read_auth_file_at(&path)?, variant)
 }
 
 fn imported_account_from_root(root: Value, variant: WbVariant) -> Option<Value> {
@@ -663,11 +868,42 @@ fn imported_account_from_root(root: Value, variant: WbVariant) -> Option<Value> 
         .or_else(|| get_str(&auth_obj, "token_type"))
         .unwrap_or_else(|| "Bearer".to_string());
     let domain = get_str(&root, "domain").or_else(|| get_str(&auth_obj, "domain"));
-    let expires_at = parse_ts(root.get("expiresAt").or_else(|| auth_obj.get("expiresAt")));
-    let refresh_expires_at = parse_ts(
+    let now = now_ms();
+    let expires_at =
+        norm_ts(root.get("expiresAt").or_else(|| auth_obj.get("expiresAt"))).or_else(|| {
+            // 兼容只带相对秒数 `expiresIn` 的导出格式。
+            auth_obj
+                .get("expiresIn")
+                .or_else(|| root.get("expiresIn"))
+                .and_then(Value::as_i64)
+                .filter(|secs| *secs > 0)
+                .map(|secs| now + secs * 1000)
+        });
+    let refresh_expires_at = norm_ts(
         root.get("refreshExpiresAt")
             .or_else(|| auth_obj.get("refreshExpiresAt")),
-    );
+    )
+    .or_else(|| {
+        auth_obj
+            .get("refreshExpiresIn")
+            .or_else(|| root.get("refreshExpiresIn"))
+            .and_then(Value::as_i64)
+            .filter(|secs| *secs > 0)
+            .map(|secs| now + secs * 1000)
+    })
+    .or_else(|| {
+        // 只给了明文 refresh token 时，取其 JWT exp 作为到期时间（不猜信封）。
+        refresh_token
+            .as_ref()
+            .and_then(Value::as_str)
+            .and_then(crate::modules::refresh::jwt_exp_ms)
+    });
+    let refreshed_at = norm_ts(
+        auth_obj
+            .get("lastRefreshTime")
+            .or_else(|| root.get("lastRefreshTime")),
+    )
+    .unwrap_or(now);
 
     access_token.as_ref()?;
 
@@ -693,18 +929,9 @@ fn imported_account_from_root(root: Value, variant: WbVariant) -> Option<Value> 
         "refreshExpiresAt": refresh_expires_at,
         "auth_raw": root,
         "profile_raw": account_obj,
-        "createdAt": now_ms(),
+        "createdAt": now,
+        "refreshedAt": refreshed_at,
     }))
-}
-
-/// 字符串时间戳转 i64（数字原样保留，不做秒/毫秒换算）。
-/// 对照 server.py `import_from_auth_file` 的 str→int 逻辑。
-fn parse_ts(v: Option<&Value>) -> Option<i64> {
-    match v {
-        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-        Some(Value::String(s)) => s.trim().parse::<f64>().ok().map(|f| f as i64),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -987,10 +1214,11 @@ mod tests {
             },
             "domain": "www.codebuddy.cn",
         });
-        // import_from_auth_file 从真实认证文件读取，此处直接测 parse_ts 与字段提取逻辑
-        assert_eq!(parse_ts(root["auth"].get("expiresAt")), Some(1791912333558));
-        assert_eq!(parse_ts(root["auth"].get("refreshToken")), None);
-        assert_eq!(parse_ts(Some(&json!("1786728333"))), Some(1786728333));
+        // import_from_auth_file 从真实认证文件读取，此处直接测时间戳归一化与字段提取逻辑
+        assert_eq!(norm_ts(root["auth"].get("expiresAt")), Some(1791912333558));
+        assert_eq!(norm_ts(root["auth"].get("refreshToken")), None);
+        // 秒级时间戳换算成毫秒（codebuddy-import 口径）。
+        assert_eq!(norm_ts(Some(&json!("1786728333"))), Some(1786728333000));
     }
 
     #[test]
@@ -1065,6 +1293,7 @@ mod tests {
     fn apply_snapshot_adopts_newer_plaintext_and_envelope_without_downgrade() {
         let plain_newer = AuthCredentialSnapshot {
             uid: "u-1".to_string(),
+            enterprise_id: None,
             access_token: json!("at-new"),
             refresh_token: json!("rt-new"),
             expires_at: Some(2_000_000_000_000),
@@ -1260,7 +1489,11 @@ mod tests {
         let legacy_logout = crate::modules::variant::auth_logout_marker_path(&legacy);
         std::fs::write(&legacy_logout, "legacy-logout").unwrap();
 
-        let targets = crate::modules::variant::auth_file_write_targets_for(&modern, &legacy);
+        let targets = crate::modules::variant::auth_file_write_targets_for_variant(
+            crate::modules::variant::WbVariant::Cn,
+            &modern,
+            &legacy,
+        );
         assert_eq!(targets, vec![modern.clone()], "已迁移时只写新位置");
         write_account_to_auth_file_targets(
             &json!({"uid": "uid-target", "access_token": "at-target"}),
@@ -1299,7 +1532,11 @@ mod tests {
         let _ = std::fs::remove_file(&legacy);
         let _ = std::fs::remove_file(&legacy_logout);
         let _ = std::fs::remove_file(crate::modules::variant::auth_migrated_marker_path(&modern));
-        let targets = crate::modules::variant::auth_file_write_targets_for(&modern, &legacy);
+        let targets = crate::modules::variant::auth_file_write_targets_for_variant(
+            crate::modules::variant::WbVariant::Cn,
+            &modern,
+            &legacy,
+        );
         assert_eq!(targets, vec![modern.clone(), legacy.clone()]);
         write_account_to_auth_file_targets(
             &json!({"uid": "uid-fresh", "access_token": "at-fresh"}),
@@ -1315,7 +1552,11 @@ mod tests {
         // 场景三：只有旧位置有登录文件（5.12 客户端）→ 只写旧位置，不凭空建新目录文件。
         let _ = std::fs::remove_file(&modern);
         std::fs::write(&legacy, b"{}").unwrap();
-        let targets = crate::modules::variant::auth_file_write_targets_for(&modern, &legacy);
+        let targets = crate::modules::variant::auth_file_write_targets_for_variant(
+            crate::modules::variant::WbVariant::Cn,
+            &modern,
+            &legacy,
+        );
         assert_eq!(targets, vec![legacy.clone()]);
         write_account_to_auth_file_targets(
             &json!({"uid": "uid-legacy", "access_token": "at-legacy"}),
@@ -1330,6 +1571,189 @@ mod tests {
             !modern.exists(),
             "5.12 客户端不应被凭空创建的新位置文件遮住"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 切换写回时保留目标账号既有条目字段、当前文件的客户端私有 auth 字段，并按
+    /// 「uid + 企业身份」去重（同 uid 的旧个人条目不能被删）。
+    #[test]
+    fn write_merges_existing_account_fields_and_client_auth_extras() {
+        let root = std::env::temp_dir().join(format!(
+            "wb-switch-auth-merge-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("workbuddy-desktop.info");
+        let existing = json!({
+            "account": {"uid": "u-new", "nickname": "旧昵称"},
+            "auth": {
+                "accessToken": "old-at",
+                "refreshToken": "old-rt",
+                "sessionState": "client-state",
+                "scope": "custom-scope",
+                "privateKey": "keep-me",
+            },
+            "accounts": [
+                {"uid": "u-old", "lastLogin": true, "wecomStatus": "non_wecom"},
+                {
+                    "uid": "u-new",
+                    "lastLogin": false,
+                    "wecomStatus": "non_wecom",
+                    "loginMethod": "wechat",
+                    "uniqueUserId": "uniq-1",
+                    "uin": "123456",
+                },
+            ],
+            "allAccounts": [
+                {"uid": "u-old", "lastLogin": true, "wecomStatus": "non_wecom"},
+                {
+                    "uid": "u-new",
+                    "lastLogin": false,
+                    "wecomStatus": "non_wecom",
+                    "loginMethod": "wechat",
+                    "uniqueUserId": "uniq-1",
+                    "uin": "123456",
+                },
+            ],
+        });
+        std::fs::write(&path, serde_json::to_string(&existing).unwrap()).unwrap();
+        let acc = json!({
+            "uid": "u-new",
+            "nickname": "新昵称",
+            "access_token": "new-at",
+            "refresh_token": "new-rt",
+            "profile_raw": {"uid": "u-new", "type": "personal"},
+            "auth_raw": {"domain": "www.workbuddy.cn"},
+        });
+        write_account_to_auth_file_targets(&acc, std::slice::from_ref(&path)).unwrap();
+        let written = read_auth_file_at(&path).unwrap();
+        // 目标条目缺失的既有字段被补全
+        assert_eq!(written["account"]["wecomStatus"], "non_wecom");
+        assert_eq!(written["account"]["loginMethod"], "wechat");
+        assert_eq!(written["account"]["uniqueUserId"], "uniq-1");
+        assert_eq!(written["account"]["uin"], "123456");
+        assert_eq!(written["account"]["lastLogin"], true);
+        assert_eq!(written["account"]["nickname"], "新昵称");
+        // 当前文件属于目标账号：客户端私有 auth 字段不被清掉
+        assert_eq!(written["auth"]["sessionState"], "client-state");
+        assert_eq!(written["auth"]["privateKey"], "keep-me");
+        assert_eq!(written["auth"]["accessToken"], "new-at");
+        assert_eq!(written["auth"]["refreshToken"], "new-rt");
+        // 其余条目保留且 lastLogin 置 false；目标只有一条
+        let all = written["allAccounts"].as_array().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["uid"], "u-old");
+        assert_eq!(all[0]["lastLogin"], false);
+        assert_eq!(all[1]["lastLogin"], true);
+        assert_eq!(written["accounts"], written["allAccounts"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 客户端信封一代的 expiresIn 必须以客户端自己的 lastRefreshTime 为基准，
+    /// 否则客户端会按「刷新时间 + 剩余秒数」把未到期的会话当成已过期。
+    #[test]
+    fn client_auth_expiry_uses_client_last_refresh_time_as_base() {
+        let now = now_ms();
+        let day = 86_400_000_i64;
+        let last_refresh = now - 10 * day;
+        let lifetime = 28 * day;
+        let expires_at = last_refresh + lifetime;
+        let acc = json!({
+            "uid": "u-enc",
+            "client_auth": {
+                "accessToken": {"$wbEncrypted": 1, "envelope": "enc-at"},
+                "refreshToken": {"$wbEncrypted": 1, "envelope": "enc-rt"},
+                "expiresAt": expires_at,
+                "refreshExpiresAt": expires_at,
+                "lastRefreshTime": last_refresh,
+            },
+        });
+        let auth = build_auth_obj(&acc);
+        assert_eq!(auth["lastRefreshTime"], last_refresh);
+        assert_eq!(auth["expiresAt"], expires_at);
+        assert_eq!(auth["expiresIn"], 28 * 86_400);
+        assert_eq!(auth["refreshExpiresIn"], 28 * 86_400);
+        assert_eq!(auth["accessToken"]["envelope"], "enc-at");
+    }
+
+    /// 同 uid 的个人 / 企业快照不得互相覆盖凭据。
+    #[test]
+    fn snapshot_enterprise_identity_must_match_account() {
+        let now = now_ms();
+        let mut personal = json!({
+            "uid": "u-1",
+            "access_token": "old-at",
+            "refresh_token": "old-rt",
+            "enterpriseId": null,
+            "refreshedAt": now - 1000,
+        });
+        let enterprise_snapshot = AuthCredentialSnapshot {
+            uid: "u-1".to_string(),
+            enterprise_id: Some("ent-1".to_string()),
+            access_token: json!("team-at"),
+            refresh_token: json!("team-rt"),
+            expires_at: None,
+            refresh_expires_at: None,
+            refreshed_at: Some(now),
+            logged_out: false,
+        };
+        assert!(!apply_snapshot_to_account(
+            &mut personal,
+            &enterprise_snapshot
+        ));
+        assert_eq!(personal["access_token"], "old-at");
+
+        let mut enterprise = json!({
+            "uid": "u-1",
+            "access_token": "old-team-at",
+            "refresh_token": "old-team-rt",
+            "enterpriseId": "ent-1",
+            "refreshedAt": now - 1000,
+        });
+        assert!(apply_snapshot_to_account(
+            &mut enterprise,
+            &enterprise_snapshot
+        ));
+        assert_eq!(enterprise["access_token"], "team-at");
+    }
+
+    /// AI 档位写入旧位置后清理新目录残留：无迁移标记才删；有标记或 CN 档位不动。
+    #[test]
+    fn stray_modern_ai_auth_file_is_removed_only_without_migration_marker() {
+        let root = std::env::temp_dir().join(format!(
+            "wb-switch-auth-cleanup-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let modern = root.join("modern").join("workbuddy-desktop-ai.info");
+        let legacy = root.join("legacy").join("workbuddy-desktop-ai.info");
+        std::fs::create_dir_all(modern.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        let modern_logout = auth_logout_marker_path(&modern);
+
+        // 无标记：AI 写旧位置时清理残留的现代文件与退出标记。
+        std::fs::write(&modern, b"{}").unwrap();
+        std::fs::write(&modern_logout, b"").unwrap();
+        remove_stray_modern_auth_at(WbVariant::Ai, &modern, &legacy);
+        assert!(!modern.exists());
+        assert!(!modern_logout.exists());
+
+        // 有迁移标记：说明客户端已是新布局，不删。
+        std::fs::write(&modern, b"{}").unwrap();
+        std::fs::write(
+            crate::modules::variant::auth_migrated_marker_path(&modern),
+            "{}",
+        )
+        .unwrap();
+        remove_stray_modern_auth_at(WbVariant::Ai, &modern, &legacy);
+        assert!(modern.exists(), "有 .migrated 标记的现代文件是客户端状态");
+
+        // CN 档位不执行 AI 残留清理。
+        std::fs::write(&modern, b"{}").unwrap();
+        let _ = std::fs::remove_file(crate::modules::variant::auth_migrated_marker_path(&modern));
+        remove_stray_modern_auth_at(WbVariant::Cn, &modern, &legacy);
+        assert!(modern.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

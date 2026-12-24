@@ -20,7 +20,8 @@ pub const WORKBUDDY_API_ENDPOINT: &str = "https://www.codebuddy.cn";
 pub const WORKBUDDY_API_PREFIX: &str = "/v2/plugin";
 pub const WORKBUDDY_PLATFORM: &str = "workbuddy";
 
-pub const OAUTH_TIMEOUT_SECONDS: i64 = 600;
+/// 浏览器扫码登录等待上限：对齐 Magpie WorkBuddy 插件 `SIGN_IN.total`（5 分钟）。
+pub const OAUTH_TIMEOUT_SECONDS: i64 = 300;
 
 pub const CHECKIN_API_PREFIX: &str = "/v2/billing/meter";
 pub const CHECKIN_LOG_KEEP_DAYS: i64 = 30;

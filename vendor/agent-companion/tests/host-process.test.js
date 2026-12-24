@@ -72,8 +72,10 @@ test('an unreadable process list or an unsupported platform stays unknown', asyn
 });
 
 test('Windows image names match their own host kind', () => {
-  const running = 'Code.exe\nCode.exe\ncrashpad_handler.exe\nWorkBuddy.exe\nWorkBuddyAI.exe\nCodeBuddy.exe\nCodeBuddy CN.exe\n';
+  const running = 'Code.exe\nCode.exe\ncrashpad_handler.exe\nWorkBuddy.exe\nWorkBuddyAI.exe\nWorkBuddy-app.exe\nWorkBuddyAI-app.exe\nCodeBuddy.exe\nCodeBuddy CN.exe\n';
   for (const kind of ['workbuddy', 'codebuddy-ide', 'vscode']) assert.equal(matchImages(running, HOST_IMAGES[kind]), true, kind);
+  assert.equal(matchImages('WorkBuddyAI-app.exe\n', HOST_IMAGES.workbuddy), true, '5.12.3+ versioned main process');
+  assert.equal(matchImages('WorkBuddy-app.exe\n', HOST_IMAGES.workbuddy), true, '5.12.3+ versioned main process');
   assert.equal(matchImages('crashpad_handler.exe\n', HOST_IMAGES.vscode), false);
   assert.equal(matchImages('CodeBuddy.exe\n', HOST_IMAGES.vscode), false);
   assert.equal(matchImages('Code.exe\n', HOST_IMAGES['codebuddy-ide']), false);

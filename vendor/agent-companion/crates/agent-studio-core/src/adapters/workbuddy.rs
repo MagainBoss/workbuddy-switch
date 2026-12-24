@@ -101,22 +101,25 @@ fn collect_log_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if let Ok(inner) = std::fs::read_dir(&path) {
-                for entry in inner.flatten() {
-                    let file = entry.path();
-                    if is_log_file(&file) {
-                        out.push(file);
-                    }
-                }
-            }
+            collect_log_files(&path, out);
         } else if is_log_file(&path) {
             out.push(path);
         }
     }
 }
 
+/// 兼容 5.12 / 5.13 的日志轮转命名：`*.log` 与 `*.log.1` / `*.log.2`。
 fn is_log_file(path: &Path) -> bool {
-    path.is_file() && path.extension().map(|e| e == "log").unwrap_or(false)
+    if !path.is_file() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name.ends_with(".log")
+        || name.rsplit_once(".log.").is_some_and(|(_, suffix)| {
+            !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit())
+        })
 }
 
 fn wait_text(p: &Value) -> String {
@@ -172,6 +175,30 @@ fn looks_like_workbuddy_home(dir: &Path) -> bool {
     dir.is_dir() && (dir.join("settings.json").exists() || dir.join("workbuddy.db").exists())
 }
 
+fn config_dir_from_env(name: &str, home: &Path) -> Option<PathBuf> {
+    let raw = std::env::var(name).ok()?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let expanded = if raw == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    expanded.is_absolute().then_some(expanded)
+}
+
+fn workbuddy_config_dirs(home: &Path) -> (PathBuf, PathBuf) {
+    let international = config_dir_from_env("WORKBUDDY_AI_CONFIG_DIR", home)
+        .unwrap_or_else(|| home.join(".workbuddy-ai"));
+    let domestic = config_dir_from_env("WORKBUDDY_CONFIG_DIR", home)
+        .unwrap_or_else(|| home.join(".workbuddy"));
+    (international, domestic)
+}
+
 /// International WorkBuddy AI uses `~/.workbuddy-ai`; the China desktop app uses `~/.workbuddy`.
 /// Both are live products, so hooks are installed independently when that edition is present.
 pub fn workbuddy_settings_files(home: &Path, custom: &str) -> Vec<PathBuf> {
@@ -184,11 +211,10 @@ pub fn workbuddy_settings_files(home: &Path, custom: &str) -> Vec<PathBuf> {
         return dir.is_dir().then(|| vec![settings_json(dir)]).unwrap_or_default();
     }
     let mut files = Vec::new();
-    let international = home.join(".workbuddy-ai");
+    let (international, domestic) = workbuddy_config_dirs(home);
     if international.is_dir() || international.join("settings.json").exists() {
         files.push(settings_json(international));
     }
-    let domestic = home.join(".workbuddy");
     // A bare `~/.workbuddy` may only hold toolchain binaries for the international app.
     if looks_like_workbuddy_home(&domestic) {
         files.push(settings_json(domestic));
@@ -529,10 +555,8 @@ impl Collector {
         }
         self.workbuddy_log_watch.last_scan = time;
         let mut files = Vec::new();
-        for root in [
-            self.home.join(".workbuddy-ai").join("logs"),
-            self.home.join(".workbuddy").join("logs"),
-        ] {
+        let (international, domestic) = workbuddy_config_dirs(&self.home);
+        for root in [international.join("logs"), domestic.join("logs")] {
             collect_log_files(&root, &mut files);
         }
         let prime_only = !self.workbuddy_log_watch.primed;
@@ -678,5 +702,27 @@ mod approval_log_tests {
             parse_approval_line("Sandbox approval timed out after 1800000ms, denying"),
             None
         );
+    }
+
+    #[test]
+    fn collects_nested_sdk_rotated_logs() {
+        let root = std::env::temp_dir().join(format!(
+            "astra-workbuddy-logs-{}",
+            std::process::id()
+        ));
+        let conversations = root.join("2026-12-22").join("sdk").join("conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        let rotated = conversations.join("b3df1149-8a3f-4d73-b7a4-c71c46e15762.log.1");
+        let plain = root.join("2026-12-22").join("main.log");
+        std::fs::write(&rotated, "x").unwrap();
+        std::fs::write(&plain, "x").unwrap();
+        let mut files = Vec::new();
+        collect_log_files(&root, &mut files);
+        assert!(
+            files.iter().any(|path| path == &rotated),
+            "sdk/conversations 下的 .log.1 必须被收集: {files:?}"
+        );
+        assert!(files.iter().any(|path| path == &plain));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -17,6 +17,10 @@ rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 # 会话关联的内容版本（归一化行摘要 / 全文摘要）。不能改用 DefaultHasher：跨进程
 # 与跨版本都不稳定，无法作为持久化内容身份。
 sha2 = "0.10"
+# 限额日志扫描：5.13 / AI 5.12.5 会把 sdk/conversations 日志压缩成 conversations.zip。
+# 版本与工作区其他 crate 依赖图里已有的一致；flate2 显式启用 rust_backend（miniz_oxide）。
+zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
+flate2 = "1"
 
 # CodeBuddy CN IDE Safe Storage (state.vscdb secret inject)
 aes = "0.8"
