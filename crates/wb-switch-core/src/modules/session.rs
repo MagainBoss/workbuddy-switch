@@ -10676,6 +10676,14 @@ mod tests {
         .unwrap();
     }
 
+    /// 路径在 JSONL 正文里的形态：反斜杠按 JSON 字符串规则转义（Windows 下每级 `\\`）。
+    fn json_escaped_path(path: &Path) -> String {
+        serde_json::to_string(&path.to_string_lossy())
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string()
+    }
+
     fn bundle_body_for(paths: &SessionPaths, cid: &str) -> String {
         let output = paths
             .projects_dir()
@@ -10798,7 +10806,7 @@ mod tests {
             .join("tool-results")
             .join("out.txt");
         assert!(
-            target_body.contains(&expected_output.to_string_lossy().to_string()),
+            target_body.contains(&json_escaped_path(&expected_output)),
             "{target_body}"
         );
 
@@ -11171,7 +11179,7 @@ mod tests {
             .join("tool-results")
             .join("out.txt");
         assert!(
-            copied_body.contains(&expected_output.to_string_lossy().to_string()),
+            copied_body.contains(&json_escaped_path(&expected_output)),
             "{copied_body}"
         );
         assert!(!copied_body.contains("cn-data"));
