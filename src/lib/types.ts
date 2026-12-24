@@ -226,6 +226,10 @@ export interface SessionLinkPreviewGroup {
   target: SessionLinkMember | null;
   /** 勾选时必须原样回传的预览凭据；缺失即不可勾选。 */
   previewToken?: string;
+  /** 目标副本缺失的工作区绑定 / 会话附属数据（workspace / sessionDir / rollbackFile 等）。 */
+  bundleIssues?: string[];
+  /** 是否存在可通过修复接口补齐的附属数据问题。 */
+  needsRepair?: boolean;
 }
 
 /** 关联会话预览：`supported` 为 false（或 storeStatus 为 unsupported）时不展示同步区块。 */
@@ -361,6 +365,26 @@ export interface SessionGroupPairPreview {
   reason: string;
   recordCount: { source: number; target: number; baseline: number | null } | null;
   extraTargetCount: number;
+  bundleIssues?: string[];
+  needsRepair?: boolean;
+}
+
+/** 修复关联副本缺失的工作区绑定 / 会话附属数据后的报告。 */
+export interface SessionGroupRepairReport {
+  client: SessionGroupClient;
+  variantScope: WbVariant | null;
+  groupId: string;
+  sourceMemberId: string;
+  targetMemberId: string;
+  issues: string[];
+  repaired: string[];
+  bundleKinds?: string[];
+  workspaceFixed?: boolean;
+  bodyPathsFixed?: boolean;
+  backup?: string | null;
+  alreadyOk: boolean;
+  restartedVariants?: WbVariant[];
+  reopenError?: string | null;
 }
 
 /** One read-only plan for making every active copy match a chosen group member. */

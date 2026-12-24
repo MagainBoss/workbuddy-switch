@@ -154,6 +154,10 @@ pub fn router() -> Router {
             post(api_sync_session_group_pair),
         )
         .route(
+            "/api/session-groups/repair",
+            post(api_repair_session_group_pair),
+        )
+        .route(
             "/api/session-groups/unify",
             post(api_sync_session_group_unify),
         )
@@ -1147,6 +1151,26 @@ async fn api_preview_session_group_pair(Json(body): Json<Value>) -> Response {
             .unwrap_or(""),
     );
     match session_groups::preview_pair(client, scope, args.0, args.1, args.2) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn api_repair_session_group_pair(Json(body): Json<Value>) -> Response {
+    let (client, scope) = match session_group_request(&body) {
+        Ok(value) => value,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    let args = (
+        body.get("groupId").and_then(Value::as_str).unwrap_or(""),
+        body.get("sourceMemberId")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        body.get("targetMemberId")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
+    match session_groups::repair_pair(client, scope, args.0, args.1, args.2) {
         Ok(value) => json_ok(value),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),
     }

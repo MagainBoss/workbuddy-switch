@@ -53,6 +53,7 @@ export default function SessionsPage() {
   const [unifyLoading, setUnifyLoading] = useState<string | null>(null);
   const [currentAccounts, setCurrentAccounts] = useState<SessionGroupCurrentAccount[]>([]);
   const [actionBusy, setActionBusy] = useState(false);
+  const [repairBusy, setRepairBusy] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   /** 列表卡片「… → 删除关联」的待确认目标；非空时展示确认框。 */
@@ -348,6 +349,63 @@ export default function SessionsPage() {
     }
   }
 
+  async function repairBundles(targetMemberIds?: string[]) {
+    if (!detail || actionBusy || repairBusy) return;
+    const source = detail.members.find(
+      (member) => member.memberId === sourceMemberId && member.linkState === "active" && member.canBeSource,
+    ) ?? detail.members.find((member) => member.linkState === "active" && member.canBeSource);
+    if (!source) {
+      toast.error("无法修复附属数据", { description: "没有可读取的来源副本。" });
+      return;
+    }
+    const targets = detail.members.filter(
+      (member) => member.linkState === "active" && member.memberId !== source.memberId
+        && (!targetMemberIds || targetMemberIds.includes(member.memberId)),
+    );
+    if (targets.length === 0) {
+      toast.info("没有需要检查的目标副本");
+      return;
+    }
+    setRepairBusy(true);
+    let fixed = 0;
+    const fixedDetails: string[] = [];
+    const failures: string[] = [];
+    const warnings: string[] = [];
+    try {
+      for (const target of targets) {
+        try {
+          const report = await api.repairSessionGroupPair({
+            client,
+            groupId: detail.groupId,
+            sourceMemberId: source.memberId,
+            targetMemberId: target.memberId,
+            variantScope: scope,
+          });
+          if (!report.alreadyOk) {
+            fixed += 1;
+            fixedDetails.push(`${target.accountName}：补齐 ${report.repaired.length} 项`);
+          }
+          if (report.reopenError) warnings.push(`${target.accountName}：${report.reopenError}`);
+        } catch (error) {
+          failures.push(`${target.accountName}：${api.asError(error)}`);
+        }
+      }
+      if (fixed > 0) toast.success(`已修复 ${fixed} 个副本的附属数据`, { description: fixedDetails.join("；") });
+      else if (failures.length === 0) toast.info("会话附属数据完整", { description: "未发现缺失的工作区绑定或附属文件。" });
+      if (warnings.length > 0) toast.warning("WorkBuddy 未能自动重新打开", { description: warnings.join("；") });
+      if (failures.length > 0) toast.error("部分副本附属数据修复失败", { description: failures.join("；") });
+      setUnifyPlan(null);
+      await reloadSelectedGroup();
+    } finally {
+      setRepairBusy(false);
+    }
+  }
+
+  function repairUnifyTargets() {
+    const ids = unifyPlan?.targets.filter((target) => target.preview?.needsRepair).map((target) => target.memberId) ?? [];
+    void repairBundles(ids);
+  }
+
   async function addMember() {
     if (!detail || !sourceMemberId || !addTargetId || actionBusy) return;
     if (await needsEditorRestart([addTargetId])) {
@@ -496,6 +554,8 @@ export default function SessionsPage() {
       error={detailError} loading={detailLoading} onClose={closeDetail}
       onRetry={() => { setDetailError(null); void reloadSelectedGroup(); }}
       onPrepareUnify={prepareUnify} onConfirmUnify={confirmUnify} onBatchSync={syncSafeBatch} onAdd={addMember}
+      onRepairBundles={() => repairBundles()} onRepairUnifyTargets={repairUnifyTargets}
+      repairBusy={repairBusy}
       onUnlinkMember={unlinkMember}
       addOpen={addOpen} setAddOpen={setAddOpen} fullPage={false}
     />

@@ -42,6 +42,7 @@ use crate::modules::session_backup::{
     self, BackupLifecycle, CleanupOutcome, CLEANUP_STATE_SAFE_TERMINATED,
     OPERATION_LIFECYCLE_VERSION,
 };
+use crate::modules::session_bundle::{self, AuxTableRows, BundleArtifactBackup, SpaceBinding};
 use crate::modules::session_link::{
     self, full_digest_of, BaselineState, ContentSnapshot, ContentState, LinkGroup, LinkMember,
     LinkStore, MemberState, NormalizedContent, OpPhase, Operation, OperationMember, PreviewBinding,
@@ -356,7 +357,7 @@ pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
         == 1
 }
 
-fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+pub(crate) fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
     let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
         return false;
     };
@@ -434,27 +435,29 @@ fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str) -> Value {
     if !table_exists(&conn, "sessions") {
         return json!([]);
     }
-    let has_custom = column_exists(&conn, "sessions", "custom_title");
-    let has_playground = column_exists(&conn, "sessions", "is_playground");
-    let sql = match (has_custom, has_playground) {
-        (true, true) => {
-            "SELECT id, cwd, title, custom_title, updated_at, is_playground FROM sessions \
-             WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY updated_at DESC"
-        }
-        (true, false) => {
-            "SELECT id, cwd, title, custom_title, updated_at, 0 FROM sessions \
-             WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY updated_at DESC"
-        }
-        (false, true) => {
-            "SELECT id, cwd, title, NULL, updated_at, is_playground FROM sessions \
-             WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY updated_at DESC"
-        }
-        (false, false) => {
-            "SELECT id, cwd, title, NULL, updated_at, 0 FROM sessions \
-             WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY updated_at DESC"
-        }
+    let custom_column = if column_exists(&conn, "sessions", "custom_title") {
+        "custom_title"
+    } else {
+        "NULL"
     };
-    let mut stmt = match conn.prepare(sql) {
+    let playground_column = if column_exists(&conn, "sessions", "is_playground") {
+        "is_playground"
+    } else {
+        "0"
+    };
+    // 与 WorkBuddy 客户端一致：deleted_at 为负（-1）或 NULL 都算未删除；
+    // 本地会话列表只展示 transport = 'local'（缺列旧库不加该条件）。
+    let transport_filter = if column_exists(&conn, "sessions", "transport") {
+        " AND COALESCE(transport, 'local') = 'local'"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT id, cwd, title, {custom_column}, updated_at, {playground_column} FROM sessions \
+         WHERE user_id = ?1 AND (deleted_at IS NULL OR deleted_at < 0){transport_filter} \
+         ORDER BY updated_at DESC"
+    );
+    let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
         Err(_) => return json!([]),
     };
@@ -523,22 +526,11 @@ fn backup_workbuddy_db(paths: &SessionPaths, backup_root: &Path) -> Result<PathB
         return Err("会话数据不存在，未复制".to_string());
     }
     std::fs::create_dir_all(backup_root).map_err(|error| format!("备份目录创建失败：{error}"))?;
-    for suffix in ["", "-wal", "-shm"] {
-        let src = PathBuf::from(format!("{}{}", db.to_string_lossy(), suffix));
-        if !src.is_file() {
-            continue;
-        }
-        let dest = backup_root.join(format!("workbuddy.db{suffix}"));
-        std::fs::copy(&src, &dest).map_err(|error| format!("备份 {suffix} 失败：{error}"))?;
-        let (src_len, dest_len) = (
-            std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0),
-            std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0),
-        );
-        if src_len != dest_len {
-            return Err(format!("备份 {suffix} 校验失败：大小不一致，未复制"));
-        }
-    }
-    Ok(backup_root.join("workbuddy.db"))
+    let dest = backup_root.join("workbuddy.db");
+    // 复制路径同样使用 SQLite 在线备份 API：裸复制 db/-wal/-shm 在 App 写过
+    // WAL 时可能拿到不自洽的半写状态。
+    snapshot_workbuddy_db(&db, &dest)?;
+    Ok(dest)
 }
 
 /// 数据库插入结果：`No*` 与 `SourceRowMissing` 都不允许被当成成功。
@@ -555,7 +547,7 @@ fn session_row_owner(paths: &SessionPaths, cid: &str) -> Option<String> {
     let db = paths.workbuddy_db();
     let conn = open_db(&db, true)?;
     conn.query_row(
-        "SELECT user_id FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+        "SELECT user_id FROM sessions WHERE id = ?1 AND (deleted_at IS NULL OR deleted_at < 0)",
         [cid],
         |row| row.get::<_, Option<String>>(0),
     )
@@ -583,6 +575,7 @@ fn insert_session_copy(
     }
     let src_db = source_paths.workbuddy_db();
     let same_db = src_db == dst_db;
+    let mut source_conn = None;
     let source_row = if src_db.is_file() {
         // 同档沿用读写连接（与改造前一致）；跨档对源档只读，不触碰源档 WAL 恢复。
         let Some(conn) = open_db(&src_db, !same_db) else {
@@ -591,7 +584,9 @@ fn insert_session_copy(
         if !table_exists(&conn, "sessions") {
             return Ok(DbCopyOutcome::NoSessionsTable);
         }
-        read_source_session_row(&conn, cid, source_uid)?
+        let row = read_source_session_row(&conn, cid, source_uid)?;
+        source_conn = Some(conn);
+        row
     } else {
         None
     };
@@ -599,7 +594,7 @@ fn insert_session_copy(
         return Ok(DbCopyOutcome::SourceRowMissing);
     };
 
-    let Some(conn) = open_db(&dst_db, false) else {
+    let Some(mut conn) = open_db(&dst_db, false) else {
         return Err("会话数据无法打开".to_string());
     };
     if !table_exists(&conn, "sessions") {
@@ -607,7 +602,18 @@ fn insert_session_copy(
     }
     // 写事务的提交必须可靠持久：在本次实际写连接上确认 synchronous ≥ FULL。
     session_backup::ensure_full_synchronous(&conn)?;
-    let target_cols = session_table_columns(&conn)?;
+    let space_binding = match source_conn.as_ref() {
+        Some(source) => {
+            session_bundle::resolve_space_binding(source, cid, source_uid, &conn, target_uid, true)?
+        }
+        None => SpaceBinding::Unchanged,
+    };
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("会话数据事务开启失败：{error}"))?;
+    let target_cols = session_table_columns(&tx)?;
+    let now = now_ms();
+    let live_statuses = ["working", "streaming", "pending", "planning"];
 
     let mut cols: Vec<String> = Vec::with_capacity(target_cols.len());
     let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(target_cols.len());
@@ -626,8 +632,21 @@ fn insert_session_copy(
         let value = match col.as_str() {
             "id" => rusqlite::types::Value::Text(new_cid.to_string()),
             "user_id" => rusqlite::types::Value::Text(target_uid.to_string()),
-            "created_at" | "updated_at" => rusqlite::types::Value::Integer(now_ms()),
+            "created_at" | "updated_at" | "last_activity_at" => {
+                rusqlite::types::Value::Integer(now)
+            }
             "deleted_at" => rusqlite::types::Value::Null,
+            "unread" => rusqlite::types::Value::Integer(0),
+            "transport" => rusqlite::types::Value::Text("local".to_string()),
+            "agent_dirty" | "agent_dirty_at" | "agent_last_synced" => rusqlite::types::Value::Null,
+            "status" => match value {
+                rusqlite::types::Value::Text(ref status)
+                    if live_statuses.contains(&status.as_str()) =>
+                {
+                    rusqlite::types::Value::Text("completed".to_string())
+                }
+                other => other,
+            },
             _ => value,
         };
         cols.push(col.clone());
@@ -639,8 +658,15 @@ fn insert_session_copy(
     // 用 INSERT 而不是 INSERT OR REPLACE：新 UUID 撞库时宁可失败，也不能悄悄覆盖既有会话。
     let sql = format!("INSERT INTO sessions ({colnames}) VALUES ({placeholders})");
     let params: Vec<&rusqlite::types::Value> = vals.iter().collect();
-    conn.execute(&sql, rusqlite::params_from_iter(params))
+    tx.execute(&sql, rusqlite::params_from_iter(params))
         .map_err(|e| format!("会话记录保存失败：{e}"))?;
+    // 工作区绑定：复用目标账号已有同路径空间，或按源空间克隆一个归目标账号的新空间。
+    session_bundle::apply_space_binding(&tx, target_uid, new_cid, &space_binding)?;
+    if let Some(source) = source_conn.as_ref() {
+        session_bundle::copy_aux_tables(source, &tx, cid, new_cid, target_uid)?;
+    }
+    tx.commit()
+        .map_err(|error| format!("会话数据提交失败：{error}"))?;
     Ok(DbCopyOutcome::Inserted)
 }
 
@@ -1137,7 +1163,8 @@ fn write_copy_body(
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("目标工作区目录创建失败：{error}"))?;
     }
-    let text = snapshot.text.replace(cid, new_cid);
+    let text =
+        session_bundle::rewrite_session_text(&snapshot.text, source_path, cid, &dest, new_cid);
     // 正文属于业务完成门禁：会话专用持久化写（sync_all + 父目录持久化）。
     session_backup::durable_write_str(&dest, &text)
         .map_err(|error| format!("复制后的内容保存失败：{error}"))?;
@@ -1377,12 +1404,20 @@ fn finish_copy_from_body(
     body_source: Option<&Path>,
 ) -> Result<(), String> {
     if let Some(source_path) = body_source {
-        write_copy_body(
+        let target_body = write_copy_body(
             snapshot,
             source_path,
             source_paths,
             paths,
             &operation.source.session_id,
+            &operation.target.session_id,
+        )?;
+        session_bundle::copy_bundle(
+            source_paths,
+            source_path,
+            &operation.source.session_id,
+            paths,
+            &target_body,
             &operation.target.session_id,
         )?;
         advance_operation(paths, operation, OpPhase::BodyWritten)?;
@@ -1615,6 +1650,314 @@ fn account_id_for_uid(paths: &SessionPaths, uid: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// 存量关联会话修复（返回已存在副本缺少的工作区归属与完整包）
+// ---------------------------------------------------------------------------
+
+/// 修复某个关联组内目标副本缺失的工作区绑定 / 附属文件 / 辅助表数据。
+///
+/// 只修复“目标副本已经存在”但数据不完整的情况：不改正文、不改基线、不改变成员关系；
+/// 修复前把目标数据库快照与现有附属文件备份到 `backups/session-repairs/` 下供人工核对。
+pub fn repair_linked_session(
+    source_acc: &Value,
+    target_acc: &Value,
+    group_id: &str,
+) -> Result<Value, String> {
+    let source_variant = account::variant_of(source_acc);
+    let target_variant = account::variant_of(target_acc);
+    repair_linked_session_at(
+        &SessionPaths::for_variant(source_variant),
+        source_variant,
+        source_acc,
+        &SessionPaths::for_variant(target_variant),
+        target_variant,
+        target_acc,
+        group_id,
+        process::is_workbuddy_running,
+        SessionPaths::for_variant,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn repair_linked_session_at(
+    source_paths: &SessionPaths,
+    source_variant: WbVariant,
+    source_acc: &Value,
+    target_paths: &SessionPaths,
+    target_variant: WbVariant,
+    target_acc: &Value,
+    group_id: &str,
+    is_app_running: impl Fn(WbVariant) -> bool,
+    resolve_source_paths: impl Fn(WbVariant) -> SessionPaths,
+) -> Result<Value, String> {
+    let source_uid = account_uid(source_acc);
+    let target_uid = account_uid(target_acc);
+    if source_uid.is_empty() {
+        return Err("来源账号缺少 uid，无法修复会话".to_string());
+    }
+    if target_uid.is_empty() {
+        return Err("目标账号缺少 uid，无法修复会话".to_string());
+    }
+    if source_variant == target_variant && source_uid == target_uid {
+        return Err("来源账号与目标账号相同，无需修复会话".to_string());
+    }
+    if app_running_blocks_target_write(target_paths, target_variant, &target_uid, &is_app_running) {
+        return Err(SESSION_COPY_APP_RUNNING.to_string());
+    }
+    ensure_session_copy_supported(source_paths, source_variant)?;
+    ensure_session_copy_supported(target_paths, target_variant)?;
+
+    let mut _ops_locks = Vec::new();
+    for variant in WbVariant::ALL {
+        if variant == source_variant {
+            _ops_locks.push(session_link::try_acquire_variant_ops_lock(
+                source_paths,
+                variant,
+            )?);
+        } else if variant == target_variant {
+            _ops_locks.push(session_link::try_acquire_variant_ops_lock(
+                target_paths,
+                variant,
+            )?);
+        }
+    }
+    if app_running_blocks_target_write(target_paths, target_variant, &target_uid, &is_app_running) {
+        return Err(SESSION_COPY_APP_RUNNING.to_string());
+    }
+    let recovery = recover_pending_session_operations_at_with(
+        target_paths,
+        target_variant,
+        resolve_source_paths,
+    );
+    if !recovery.is_clean()
+        || !session_link::pending_operations(target_paths, target_variant).is_empty()
+    {
+        return Err("存在未完成的会话操作，请先完成恢复后再修复".to_string());
+    }
+    let store = match session_link::load_store(target_paths) {
+        StoreState::Ready(store) => store,
+        StoreState::Missing => return Err("会话关联组不存在".to_string()),
+        StoreState::Unavailable(reason) => {
+            return Err(format!("会话关联记录暂不可用（{reason}），无法修复"))
+        }
+    };
+    let group = store
+        .groups
+        .iter()
+        .find(|group| group.id == group_id)
+        .ok_or_else(|| "会话关联组不存在".to_string())?;
+    let source_member = group
+        .members
+        .iter()
+        .find(|member| member.uid == source_uid && member.state == MemberState::Active)
+        .cloned()
+        .ok_or_else(|| "来源会话成员已失效，无法修复".to_string())?;
+    let target_member = group
+        .members
+        .iter()
+        .find(|member| member.uid == target_uid && member.state == MemberState::Active)
+        .cloned()
+        .ok_or_else(|| "目标会话成员已失效，无法修复".to_string())?;
+    let Some(source_body) = find_project_jsonl(source_paths, &source_member.session_id) else {
+        return Err("来源会话内容不存在，无法修复".to_string());
+    };
+    let Some(target_body) = find_project_jsonl(target_paths, &target_member.session_id) else {
+        return Err("目标会话内容不存在，无法修复".to_string());
+    };
+    for (paths, member) in [
+        (source_paths, &source_member),
+        (target_paths, &target_member),
+    ] {
+        if !matches!(
+            member_content_state(paths, &member.session_id),
+            ContentState::Ready(_)
+        ) {
+            return Err("双方会话内容不可验证，无法修复".to_string());
+        }
+        if !member_row_owned_by(paths, member) {
+            return Err("会话记录缺失或归属异常，无法修复".to_string());
+        }
+    }
+
+    let source_conn = open_db(&source_paths.workbuddy_db(), true)
+        .ok_or_else(|| "来源会话数据无法打开，无法修复".to_string())?;
+    let target_conn = open_db(&target_paths.workbuddy_db(), true)
+        .ok_or_else(|| "目标会话数据无法打开，无法修复".to_string())?;
+    let workspace_ready = session_bundle::target_space_ready(
+        &source_conn,
+        &source_member.session_id,
+        &source_member.uid,
+        &target_conn,
+        &target_member.uid,
+        &target_member.session_id,
+    )?;
+    let mut issues = session_bundle::bundle_issues(
+        source_paths,
+        &source_body,
+        &source_member.session_id,
+        target_paths,
+        &target_body,
+        &target_member.session_id,
+    );
+    if !workspace_ready {
+        issues.push("workspace".to_string());
+    }
+    // 旧版跨档复制只替换了 cid，正文内嵌绝对路径可能仍指向来源档数据根；
+    // 修复时同步改写这些路径（归一化摘要必须保持不变，不改会话内容）。
+    let original_target_body = std::fs::read_to_string(&target_body)
+        .map_err(|error| format!("目标会话内容读取失败：{error}"))?;
+    let rewritten_target_body = session_bundle::rewrite_session_text(
+        &original_target_body,
+        &source_body,
+        &source_member.session_id,
+        &target_body,
+        &target_member.session_id,
+    );
+    let body_paths_fixed = rewritten_target_body != original_target_body;
+    if body_paths_fixed {
+        let before =
+            session_link::normalize_jsonl(&original_target_body, &target_member.session_id)?;
+        let after =
+            session_link::normalize_jsonl(&rewritten_target_body, &target_member.session_id)?;
+        if before.total_digest != after.total_digest {
+            return Err("修复正文路径会改变内容摘要，已停止修复".to_string());
+        }
+        issues.push("bodyPaths".to_string());
+    }
+    if issues.is_empty() {
+        return Ok(json!({
+            "groupId": group_id,
+            "sourceMemberId": source_member.member_id,
+            "targetMemberId": target_member.member_id,
+            "issues": [],
+            "repaired": [],
+            "bodyPathsFixed": false,
+            "alreadyOk": true,
+        }));
+    }
+
+    // 修复前备份：数据库快照 + 目标现有附属文件，保留在独立目录供人工核对。
+    let backup_dir = target_paths
+        .backup_root()
+        .join("session-repairs")
+        .join(format!(
+            "{}-{}-{}",
+            target_variant.as_str(),
+            target_member.session_id,
+            uuid::Uuid::new_v4().simple()
+        ));
+    std::fs::create_dir_all(&backup_dir)
+        .map_err(|error| format!("修复备份目录创建失败：{error}"))?;
+    snapshot_workbuddy_db(
+        &target_paths.workbuddy_db(),
+        &backup_dir.join("workbuddy.db"),
+    )?;
+    let bundle_backup = session_bundle::backup_bundle_originals(
+        target_paths,
+        &target_body,
+        &target_member.session_id,
+        &backup_dir,
+    )?;
+    let backup_meta = json!({
+        "version": 1,
+        "groupId": group_id,
+        "sourceMemberId": source_member.member_id,
+        "targetMemberId": target_member.member_id,
+        "issues": issues,
+        "bundleBackup": bundle_backup,
+    });
+    session_backup::durable_write_str(
+        &backup_dir.join("repair-manifest.json"),
+        &serde_json::to_string_pretty(&backup_meta).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| format!("修复清单保存失败：{error}"))?;
+    session_backup::durable_write_str(&backup_dir.join("target-body.jsonl"), &original_target_body)
+        .map_err(|error| format!("目标正文备份保存失败：{error}"))?;
+
+    let binding = session_bundle::resolve_space_binding(
+        &source_conn,
+        &source_member.session_id,
+        &source_member.uid,
+        &target_conn,
+        &target_member.uid,
+        true,
+    )?;
+    let aux_tables = session_bundle::snapshot_aux_tables(&source_conn, &source_member.session_id)?;
+    drop(target_conn);
+    drop(source_conn);
+
+    let bundle_kinds = session_bundle::copy_bundle(
+        source_paths,
+        &source_body,
+        &source_member.session_id,
+        target_paths,
+        &target_body,
+        &target_member.session_id,
+    )?;
+    if body_paths_fixed {
+        session_backup::durable_write_str(&target_body, &rewritten_target_body)
+            .map_err(|error| format!("目标正文路径修复保存失败：{error}"))?;
+    }
+
+    let mut conn = open_db(&target_paths.workbuddy_db(), false)
+        .ok_or_else(|| "目标会话数据无法打开，无法修复".to_string())?;
+    session_backup::ensure_full_synchronous(&conn)?;
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("会话数据事务开启失败：{error}"))?;
+    if !workspace_ready {
+        session_bundle::apply_space_binding(
+            &tx,
+            &target_member.uid,
+            &target_member.session_id,
+            &binding,
+        )?;
+    }
+    let now = now_ms();
+    let mut sets = vec!["updated_at = ?".to_string()];
+    let mut params: Vec<rusqlite::types::Value> = vec![now.into()];
+    if column_exists(&tx, "sessions", "last_activity_at") {
+        sets.push("last_activity_at = ?".to_string());
+        params.push(now.into());
+    }
+    params.push(target_member.session_id.clone().into());
+    params.push(target_member.uid.clone().into());
+    let sql = format!(
+        "UPDATE sessions SET {} WHERE id = ? AND user_id = ? \
+         AND (deleted_at IS NULL OR deleted_at < 0)",
+        sets.join(", ")
+    );
+    let affected = tx
+        .execute(&sql, rusqlite::params_from_iter(params.iter()))
+        .map_err(|error| format!("目标会话记录修复失败：{error}"))?;
+    if affected != 1 {
+        return Err("目标会话记录归属校验失败，未完成修复".to_string());
+    }
+    if !aux_tables.is_empty() {
+        session_bundle::apply_aux_snapshot_replace(
+            &tx,
+            &target_member.session_id,
+            &target_member.uid,
+            &aux_tables,
+        )?;
+    }
+    tx.commit()
+        .map_err(|error| format!("会话数据提交失败：{error}"))?;
+
+    Ok(json!({
+        "groupId": group_id,
+        "sourceMemberId": source_member.member_id,
+        "targetMemberId": target_member.member_id,
+        "issues": issues,
+        "repaired": issues,
+        "bundleKinds": bundle_kinds,
+        "workspaceFixed": !workspace_ready,
+        "bodyPathsFixed": body_paths_fixed,
+        "backup": backup_dir.to_string_lossy(),
+        "alreadyOk": false,
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // 同步预览与执行契约（design §5 / §6）
 // ---------------------------------------------------------------------------
 
@@ -1707,9 +2050,9 @@ fn session_row_info(paths: &SessionPaths, cid: &str) -> Option<(String, String)>
         return None;
     }
     let sql = if column_exists(&conn, "sessions", "custom_title") {
-        "SELECT title, custom_title, cwd FROM sessions WHERE id = ?1 AND deleted_at IS NULL"
+        "SELECT title, custom_title, cwd FROM sessions WHERE id = ?1 AND (deleted_at IS NULL OR deleted_at < 0)"
     } else {
-        "SELECT title, NULL, cwd FROM sessions WHERE id = ?1 AND deleted_at IS NULL"
+        "SELECT title, NULL, cwd FROM sessions WHERE id = ?1 AND (deleted_at IS NULL OR deleted_at < 0)"
     };
     conn.query_row(sql, [cid], |row| {
         Ok((
@@ -1764,9 +2107,10 @@ fn read_member_status(paths: &SessionPaths, cid: &str) -> Result<SessionStatus, 
         .optional()
         .map_err(|error| format!("会话状态读取失败：{error}"))?;
     match row {
-        // 行不存在或已软删除：与 Absent 同义。
-        None | Some((_, Some(_))) => Ok(SessionStatus::Absent),
-        Some((status, None)) => Ok(SessionStatus::Present(status)),
+        // 行不存在或已软删除：与 Absent 同义（WorkBuddy 用 deleted_at = -1 表示未删除）。
+        None => Ok(SessionStatus::Absent),
+        Some((_, Some(deleted_at))) if deleted_at >= 0 => Ok(SessionStatus::Absent),
+        Some((status, _)) => Ok(SessionStatus::Present(status)),
     }
 }
 
@@ -2066,6 +2410,59 @@ fn session_links_preview_cross_at(
     Ok(report)
 }
 
+/// 预览时检查目标副本缺少哪些工作区绑定 / 附属数据（只读检查，不修改任何文件）。
+fn preview_bundle_issues(
+    source_paths: &SessionPaths,
+    source_member: &LinkMember,
+    target_paths: &SessionPaths,
+    target_member: &LinkMember,
+) -> Vec<String> {
+    let (Some(source_body), Some(target_body)) = (
+        find_project_jsonl(source_paths, &source_member.session_id),
+        find_project_jsonl(target_paths, &target_member.session_id),
+    ) else {
+        return Vec::new();
+    };
+    let mut issues = Vec::new();
+    if let (Some(source_conn), Some(target_conn)) = (
+        open_db(&source_paths.workbuddy_db(), true),
+        open_db(&target_paths.workbuddy_db(), true),
+    ) {
+        match session_bundle::target_space_ready(
+            &source_conn,
+            &source_member.session_id,
+            &source_member.uid,
+            &target_conn,
+            &target_member.uid,
+            &target_member.session_id,
+        ) {
+            Ok(false) => issues.push("workspace".to_string()),
+            _ => {}
+        }
+    }
+    issues.extend(session_bundle::bundle_issues(
+        source_paths,
+        &source_body,
+        &source_member.session_id,
+        target_paths,
+        &target_body,
+        &target_member.session_id,
+    ));
+    if let Ok(target_text) = std::fs::read_to_string(&target_body) {
+        let rewritten = session_bundle::rewrite_session_text(
+            &target_text,
+            &source_body,
+            &source_member.session_id,
+            &target_body,
+            &target_member.session_id,
+        );
+        if rewritten != target_text {
+            issues.push("bodyPaths".to_string());
+        }
+    }
+    issues
+}
+
 /// 单个关联组的预览项。
 ///
 /// 记录数与差集只用于向用户解释；能否勾选只由判定结果决定（design §3.2）。
@@ -2111,11 +2508,15 @@ fn preview_group_item(
             "recordCount": {"source": 0, "target": 0, "baseline": null},
             "source": source_summary,
             "target": target_summary,
+            "bundleIssues": [],
+            "needsRepair": false,
         });
     };
 
     let source_paths = member_paths(group, source_member);
     let target_paths = member_paths(group, target_member);
+    let bundle_issues =
+        preview_bundle_issues(&source_paths, source_member, &target_paths, target_member);
     let baseline = session_link::load_pair_baseline(
         store_paths,
         group,
@@ -2162,6 +2563,7 @@ fn preview_group_item(
         || decision.verdict == SyncVerdict::Ahead
         || (archive_action.is_some() && decision.verdict == SyncVerdict::Identical);
 
+    let needs_repair = !bundle_issues.is_empty();
     let mut item = json!({
         "groupId": group.id,
         "title": title,
@@ -2180,6 +2582,8 @@ fn preview_group_item(
         },
         "source": source_summary,
         "target": target_summary,
+        "bundleIssues": bundle_issues,
+        "needsRepair": needs_repair,
     });
     if let Some(action) = archive_action.as_deref() {
         item["archiveAction"] = json!(action);
@@ -2220,10 +2624,17 @@ struct SyncWritePlan {
     target_member: LinkMember,
     source_snapshot: ContentSnapshot,
     target_snapshot: ContentSnapshot,
-    /// 待写入目标的新正文：来源正文按本副本 sessionId 替换为目标 sessionId。
+    source_body_path: PathBuf,
+    target_body_path: PathBuf,
+    /// 待写入目标的新正文：来源正文按本副本 sessionId 替换为目标 sessionId，
+    /// 并改写内嵌的绝对路径（跨档数据根 / 项目目录）。
     incoming_text: String,
     /// 待写入正文的归一化内容（执行后据此复算摘要核验）。
     incoming: NormalizedContent,
+    /// 工作区绑定方案：复用目标账号已有等价空间或按源空间克隆。
+    space_binding: SpaceBinding,
+    /// 来源会话的每会话辅助表快照（session_usage / interruptions / model switches）。
+    aux_tables: Vec<AuxTableRows>,
     /// 提交前该成员对的基线引用（清单里记录，便于人工比对）。
     old_baseline_ref: Option<String>,
     /// 本次是否把目标对齐为 `archived`：状态模式下是唯一动作，正文模式下是副作用。
@@ -2397,28 +2808,76 @@ fn plan_sync_selection(
     } else {
         None
     };
-    // 正文模式：目标正文 = 来源正文，只把本副本 sessionId 换成目标 sessionId。
+    // 正文模式：目标正文 = 来源正文，sessionId 改写为目标 sessionId，并改写内嵌绝对路径。
     // 状态模式：正文零写入，待写入内容就是目标自己的快照（恢复据此核验「正文没被改」）。
-    let (incoming_text, incoming) = if selection.mode == SyncMode::StatusOnly {
-        (
-            target_snapshot.text.clone(),
-            target_snapshot.normalized.clone(),
-        )
-    } else {
-        let incoming_text = source_snapshot
-            .text
-            .replace(&source_member.session_id, &target_member.session_id);
-        let incoming =
-            match session_link::normalize_jsonl(&incoming_text, &target_member.session_id) {
-                Ok(normalized) => normalized,
-                Err(reason) => {
-                    return SyncItemOutcome::Rejected {
-                        message: format!("目标内容无法按来源内容生成（{reason}），已拒绝"),
-                    }
-                }
-            };
-        (incoming_text, incoming)
+    let Some(source_body_path) = find_project_jsonl(source_paths, &source_member.session_id) else {
+        return skip("来源会话内容不存在，检查结果已失效".to_string());
     };
+    let Some(target_body_path) = find_project_jsonl(paths, &target_member.session_id) else {
+        return skip("目标会话内容不存在，检查结果已失效".to_string());
+    };
+    let (incoming_text, incoming, space_binding, aux_tables) =
+        if selection.mode == SyncMode::StatusOnly {
+            (
+                target_snapshot.text.clone(),
+                target_snapshot.normalized.clone(),
+                SpaceBinding::Unchanged,
+                Vec::new(),
+            )
+        } else {
+            let incoming_text = session_bundle::rewrite_session_text(
+                &source_snapshot.text,
+                &source_body_path,
+                &source_member.session_id,
+                &target_body_path,
+                &target_member.session_id,
+            );
+            let incoming =
+                match session_link::normalize_jsonl(&incoming_text, &target_member.session_id) {
+                    Ok(normalized) => normalized,
+                    Err(reason) => {
+                        return SyncItemOutcome::Rejected {
+                            message: format!("目标内容无法按来源内容生成（{reason}），已拒绝"),
+                        }
+                    }
+                };
+            let (space_binding, aux_tables) = match (
+                open_db(&source_paths.workbuddy_db(), true),
+                open_db(&paths.workbuddy_db(), true),
+            ) {
+                (Some(source_conn), Some(target_conn)) => {
+                    let binding = match session_bundle::resolve_space_binding(
+                        &source_conn,
+                        &source_member.session_id,
+                        &source_member.uid,
+                        &target_conn,
+                        &target_member.uid,
+                        false,
+                    ) {
+                        Ok(binding) => binding,
+                        Err(error) => {
+                            return SyncItemOutcome::Rejected {
+                                message: format!("工作区绑定无法确认（{error}），已拒绝"),
+                            }
+                        }
+                    };
+                    let aux = match session_bundle::snapshot_aux_tables(
+                        &source_conn,
+                        &source_member.session_id,
+                    ) {
+                        Ok(aux) => aux,
+                        Err(error) => {
+                            return SyncItemOutcome::Rejected {
+                                message: format!("会话辅助数据无法读取（{error}），已拒绝"),
+                            }
+                        }
+                    };
+                    (binding, aux)
+                }
+                _ => (SpaceBinding::Unchanged, Vec::new()),
+            };
+            (incoming_text, incoming, space_binding, aux_tables)
+        };
     SyncItemOutcome::Validated {
         mode: selection.mode,
         verdict: decision.verdict,
@@ -2430,8 +2889,12 @@ fn plan_sync_selection(
             target_member: target_member.clone(),
             source_snapshot: source_snapshot.clone(),
             target_snapshot: target_snapshot.clone(),
+            source_body_path,
+            target_body_path,
             incoming_text,
             incoming,
+            space_binding,
+            aux_tables,
             old_baseline_ref: live.baseline_ref,
             archive_target: archive_authorized,
             target_status_before,
@@ -2869,9 +3332,15 @@ struct SyncBackupDb {
     target_row: Option<SyncBackupRow>,
     /// 本次写入目标行的 updated_at（恢复时据此判断这一步是否已应用）。
     new_updated_at: i64,
+    /// 本次同时写入的 `last_activity_at`（侧栏排序依据）；旧清单缺省为 None。
+    #[serde(default)]
+    new_last_activity_at: Option<i64>,
     /// 本次要写入的 `status`；旧清单与不做状态同步的操作缺省为 None。
     #[serde(default)]
     new_status: Option<String>,
+    /// 本次要应用的工作区绑定；旧清单缺省为 None。
+    #[serde(default)]
+    space_binding: Option<SpaceBinding>,
 }
 
 /// 同步备份清单：路径、目标行、备份位置与恢复方法（design §5.4）。
@@ -2891,6 +3360,12 @@ struct SyncBackupManifest {
     target: SyncBackupMember,
     incoming: SyncBackupPayload,
     db: SyncBackupDb,
+    /// 会话附属文件/索引的备份与待写入清单；旧清单缺省为空。
+    #[serde(default)]
+    bundle: Vec<BundleArtifactBackup>,
+    /// 来源会话的每会话辅助表快照（恢复时按同一份数据重放）；旧清单缺省为空。
+    #[serde(default)]
+    aux_tables: Vec<AuxTableRows>,
     /// 本次要提交的新配对基线引用（恢复补完复用同一个引用，不重复新建）。
     /// 仅同步归档不产生新基线，为 None；旧清单的字符串仍读为 Some。
     #[serde(default)]
@@ -3077,6 +3552,7 @@ fn verify_sync_backup(dir: &Path, manifest: &SyncBackupManifest) -> Result<(), S
     if !table_exists(&conn, "sessions") {
         return Err("数据库快照缺少数据表，已停止恢复".to_string());
     }
+    session_bundle::verify_bundle_backup(dir, &manifest.bundle)?;
     Ok(())
 }
 
@@ -3107,6 +3583,7 @@ fn create_sync_backup(
     paths: &SessionPaths,
     variant: WbVariant,
     operation_id: &str,
+    source_paths: &SessionPaths,
     plan: &SyncWritePlan,
     target_body_path: &Path,
     new_updated_at: i64,
@@ -3151,6 +3628,21 @@ fn create_sync_backup(
     {
         return Err("目标会话的状态在校验后发生变化，已停止保存".to_string());
     }
+    // 3.5) 会话完整包（tool-results / subagents / 回滚 / 工作区快照 / 变更与产物索引）
+    // 的覆盖前备份与本次待写入内容；仅同步归档不改动任何附属数据。
+    let bundle = if plan.mode == SyncMode::StatusOnly {
+        Vec::new()
+    } else {
+        session_bundle::stage_bundle(
+            source_paths,
+            &plan.source_body_path,
+            &plan.source_member.session_id,
+            paths,
+            target_body_path,
+            &plan.target_member.session_id,
+            &dir,
+        )?
+    };
 
     let manifest = SyncBackupManifest {
         version: SYNC_BACKUP_VERSION,
@@ -3190,17 +3682,24 @@ fn create_sync_backup(
             method: DB_SNAPSHOT_METHOD.to_string(),
             target_row,
             new_updated_at,
+            new_last_activity_at: (plan.mode != SyncMode::StatusOnly).then_some(new_updated_at),
             new_status: plan
                 .archive_target
                 .then(|| SESSION_STATUS_ARCHIVED.to_string()),
+            space_binding: (plan.mode != SyncMode::StatusOnly)
+                .then(|| plan.space_binding.clone()),
         },
+        bundle,
+        aux_tables: plan.aux_tables.clone(),
         new_baseline_ref: new_baseline_ref.map(str::to_string),
         old_baseline_ref: plan.old_baseline_ref.clone(),
         last_synced_at,
         restore_steps: vec![
             "目标内容：从 bodies/ 下 original-*.jsonl 写回目标路径（先校验当前内容是否为本次保存的内容）"
                 .to_string(),
-            "目标会话记录：把 sessions.updated_at 还原为清单 db.targetRow.updatedAt（先校验归属与当前值）"
+            "目标会话记录：把 sessions.updated_at / last_activity_at / space_id 还原为覆盖前值（先校验归属与当前值）"
+                .to_string(),
+            "会话附属数据：bundle/original 下为覆盖前的 tool-results、子代理、回滚、工作区快照与变更索引"
                 .to_string(),
             "数据库：workbuddy.db 为本次保存前的一致性快照，可用 SQLite 打开核对；不要整库覆盖当前库"
                 .to_string(),
@@ -3316,13 +3815,17 @@ struct StatusChange<'a> {
 
 /// 更新目标会话行：`updated_at` 恒写，状态只在本次获得授权时按前置值条件写入。
 ///
-/// 只改 updated_at（与本次状态）；sessionId、标题与 custom_title 必须与覆盖前一致（R4）。
+/// 正文同步还写入 `last_activity_at`（侧栏排序依据）、工作区绑定与每会话辅助表；
+/// sessionId、标题与 custom_title 必须与覆盖前一致（R4）。
 fn update_target_session_row(
     paths: &SessionPaths,
     target: &OperationMember,
     new_updated_at: i64,
     before: Option<&SyncBackupRow>,
     status_change: Option<&StatusChange<'_>>,
+    space_binding: Option<&SpaceBinding>,
+    new_last_activity_at: Option<i64>,
+    aux_tables: &[AuxTableRows],
 ) -> Result<(), String> {
     let mut conn = open_db(&paths.workbuddy_db(), false)
         .ok_or_else(|| "会话数据无法打开，未同步".to_string())?;
@@ -3334,36 +3837,52 @@ fn update_target_session_row(
     let tx = conn
         .transaction()
         .map_err(|error| format!("会话数据事务开启失败：{error}"))?;
-    // 状态写入用条件 UPDATE：目标在事务内被改为活跃态/被取消归档时 affected 为 0，
-    // 事务外的一次读取不能替代事务内的条件。
-    let affected = match status_change {
-        // `status = after` 这一支是幂等重放：数据库已提交但阶段标记未推进时，恢复会
-        // 再跑一次本函数。前置值不匹配就不写——活跃态、未知值均被排除在外。
-        Some(change) => tx.execute(
-            "UPDATE sessions SET updated_at = ?1, status = ?2 \
-             WHERE id = ?3 AND user_id = ?4 AND deleted_at IS NULL \
-             AND (status = ?5 OR status = ?6)",
-            rusqlite::params![
-                new_updated_at,
-                change.after,
-                target.session_id,
-                target.uid,
-                change.before,
-                change.after
-            ],
-        ),
-        None => tx.execute(
-            "UPDATE sessions SET updated_at = ?1 \
-             WHERE id = ?2 AND user_id = ?3 AND deleted_at IS NULL",
-            rusqlite::params![new_updated_at, target.session_id, target.uid],
-        ),
+    // 工作区绑定与正文同步在同一事务内提交：目标空间缺失时整个步骤回滚，不留下
+    // 「时间戳写了但工作区没绑上」的半成品。
+    if let Some(binding) = space_binding {
+        if !matches!(binding, SpaceBinding::Unchanged) {
+            session_bundle::apply_space_binding(&tx, &target.uid, &target.session_id, binding)?;
+        }
     }
-    .map_err(|error| format!("目标会话记录更新失败：{error}"))?;
+    let mut sets = vec!["updated_at = ?".to_string()];
+    let mut params: Vec<rusqlite::types::Value> = vec![new_updated_at.into()];
+    if let Some(last_activity_at) = new_last_activity_at {
+        if column_exists(&tx, "sessions", "last_activity_at") {
+            sets.push("last_activity_at = ?".to_string());
+            params.push(last_activity_at.into());
+        }
+    }
+    let mut tail =
+        String::from(" WHERE id = ? AND user_id = ? AND (deleted_at IS NULL OR deleted_at < 0)");
+    let mut where_params: Vec<rusqlite::types::Value> =
+        vec![target.session_id.clone().into(), target.uid.clone().into()];
+    if let Some(change) = status_change {
+        // 状态写入用条件 UPDATE：目标在事务内被改为活跃态/被取消归档时 affected 为 0，
+        // 事务外的一次读取不能替代事务内的条件。`status = after` 这一支同时是幂等重放。
+        sets.push("status = ?".to_string());
+        params.push(change.after.to_string().into());
+        tail.push_str(" AND (status = ? OR status = ?)");
+        where_params.push(change.before.clone().into());
+        where_params.push(change.after.to_string().into());
+    }
+    let sql = format!("UPDATE sessions SET {} {tail}", sets.join(", "));
+    params.extend(where_params);
+    let affected = tx
+        .execute(&sql, rusqlite::params_from_iter(params.iter()))
+        .map_err(|error| format!("目标会话记录更新失败：{error}"))?;
     if affected != 1 {
         return Err(
             "目标会话记录归属校验失败：会话不存在、不属于目标账号或已被删除，未按成功处理"
                 .to_string(),
         );
+    }
+    if !aux_tables.is_empty() {
+        session_bundle::apply_aux_snapshot_replace(
+            &tx,
+            &target.session_id,
+            &target.uid,
+            aux_tables,
+        )?;
     }
     match (read_session_row(&tx, &target.session_id)?, before) {
         (None, _) => return Err("目标会话记录保存后不可见，未按成功处理".to_string()),
@@ -3506,7 +4025,15 @@ fn restore_sync_backup_body(
         String::from_utf8(bytes).map_err(|_| "备份内容不是合法 UTF-8，未回滚".to_string())?;
     let target_body_path = validated_target_body_path(paths, manifest)?;
     session_backup::durable_write_str(&target_body_path, &text)
-        .map_err(|error| format!("目标内容回滚失败：{error}"))
+        .map_err(|error| format!("目标内容回滚失败：{error}"))?;
+    session_bundle::restore_bundle(
+        paths,
+        dir,
+        &target_body_path,
+        &manifest.target.session_id,
+        &manifest.bundle,
+    )?;
+    Ok(())
 }
 
 /// 清单里的状态写入要求（新状态 + 覆盖前状态）；缺覆盖前状态即不可核验。
@@ -3590,6 +4117,9 @@ fn run_status_only_phases(
         manifest.db.new_updated_at,
         manifest.db.target_row.as_ref(),
         Some(&status_change),
+        None,
+        None,
+        &[],
     )?;
     advance_operation(paths, operation, OpPhase::DbWritten)?;
     // 3) 不提交基线、不推进目标成员 lastSyncedAt：正文与配对基线保持原值。
@@ -3613,11 +4143,11 @@ fn run_sync_phases(
     if manifest.mode == SyncMode::StatusOnly {
         return run_status_only_phases(paths, operation, manifest, body);
     }
+    let target_body_path = validated_target_body_path(paths, manifest)?;
     let normalized = match body {
-        // 已写入：只核验现场，不重写。
+        // 已写入：只核验现场，不重写正文；若上次中断在完整包之前，则补齐完整包并推进阶段。
         SyncBodyState::Ours => {
-            let target_body_path = validated_target_body_path(paths, manifest)?;
-            match session_link::read_content_snapshot(
+            let content = match session_link::read_content_snapshot(
                 &target_body_path,
                 &manifest.target.session_id,
             ) {
@@ -3633,7 +4163,18 @@ fn run_sync_phases(
                 ContentState::Unavailable(reason) => {
                     return Err(format!("目标内容无法验证（{reason}），已停止恢复"))
                 }
+            };
+            if operation.phase < OpPhase::BodyWritten {
+                session_bundle::apply_bundle(
+                    paths,
+                    backup_dir,
+                    &target_body_path,
+                    &manifest.target.session_id,
+                    &manifest.bundle,
+                )?;
+                advance_operation(paths, operation, OpPhase::BodyWritten)?;
             }
+            content
         }
         SyncBodyState::PreSync | SyncBodyState::Gone => {
             let normalized = apply_sync_body(
@@ -3641,6 +4182,13 @@ fn run_sync_phases(
                 backup_dir,
                 manifest,
                 &operation.expected_content_digest,
+            )?;
+            session_bundle::apply_bundle(
+                paths,
+                backup_dir,
+                &target_body_path,
+                &manifest.target.session_id,
+                &manifest.bundle,
             )?;
             advance_operation(paths, operation, OpPhase::BodyWritten)?;
             normalized
@@ -3671,6 +4219,9 @@ fn run_sync_phases(
             manifest.db.new_updated_at,
             manifest.db.target_row.as_ref(),
             status_change.as_ref(),
+            manifest.db.space_binding.as_ref(),
+            manifest.db.new_last_activity_at,
+            &manifest.aux_tables,
         )?;
     }
     advance_operation(paths, operation, OpPhase::DbWritten)?;
@@ -3710,8 +4261,7 @@ fn execute_sync_item(
                 .unwrap_or_else(|| "等待恢复".to_string())
         ));
     }
-    let target_body_path = find_project_jsonl(paths, &plan.target_member.session_id)
-        .ok_or_else(|| "目标内容不存在，未同步".to_string())?;
+    let target_body_path = plan.target_body_path.clone();
     let new_updated_at = now_ms();
     let last_synced_at = now_ms();
     // 仅同步归档不产生新正文，也就没有新配对基线：显式记为 None，不用空引用占位。
@@ -3731,6 +4281,7 @@ fn execute_sync_item(
         paths,
         context.variant,
         &lifecycle.operation_id,
+        context.source_paths,
         plan,
         &target_body_path,
         new_updated_at,
@@ -4056,7 +4607,7 @@ fn recover_sync_operation(paths: &SessionPaths, mut operation: Operation) -> Rec
     let row_absent = match &row {
         None => true,
         // 已删除的会话（软删除）同样没有可更新的行：会话在 App 里已经不存在。
-        Some(row) => row.deleted_at.is_some(),
+        Some(row) => row.deleted_at.is_some_and(|value| value >= 0),
     };
     if row_absent {
         // 没有可更新的行就无法补完。若残留的是本次写入的正文，按清单回滚成覆盖前
@@ -4144,7 +4695,36 @@ fn recover_copy_operation(
 
     // 1) 目标正文：已写成则直接复用；未写成则用当前源内容补写；被改动则停止。
     let normalized = match check_target_body(paths, &operation) {
-        BodyCheck::Verified(normalized) => normalized,
+        BodyCheck::Verified(normalized) => {
+            // 正文已写成但阶段尚未推进：可能是上次写到正文后中断，需要把完整包补齐。
+            if operation.phase < OpPhase::BodyWritten {
+                let Some(source_path) =
+                    find_project_jsonl(read_paths, &operation.source.session_id)
+                else {
+                    abandon_operation(paths, &mut operation);
+                    return RecoverOutcome::Abandoned(operation_id);
+                };
+                let Some(target_body) = find_project_jsonl(paths, &operation.target.session_id)
+                else {
+                    return needs("目标内容丢失，已停止恢复".to_string(), false);
+                };
+                if let Err(error) = session_bundle::copy_bundle(
+                    read_paths,
+                    &source_path,
+                    &operation.source.session_id,
+                    paths,
+                    &target_body,
+                    &operation.target.session_id,
+                ) {
+                    fail_operation(paths, &mut operation, &error);
+                    return needs(error, true);
+                }
+                if let Err(error) = advance_operation(paths, &mut operation, OpPhase::BodyWritten) {
+                    return needs(error, true);
+                }
+            }
+            normalized
+        }
         BodyCheck::NeedsRecovery(reason) => return needs(reason, false),
         BodyCheck::Absent => {
             let Some(source_path) = find_project_jsonl(read_paths, &operation.source.session_id)
@@ -4173,6 +4753,25 @@ fn recover_copy_operation(
                 read_paths,
                 paths,
                 &operation.source.session_id,
+                &operation.target.session_id,
+            ) {
+                fail_operation(paths, &mut operation, &error);
+                return needs(error, true);
+            }
+            let target_body = match find_project_jsonl(paths, &operation.target.session_id) {
+                Some(path) => path,
+                None => {
+                    let error = "目标内容写入后无法定位，已停止恢复".to_string();
+                    fail_operation(paths, &mut operation, &error);
+                    return needs(error, true);
+                }
+            };
+            if let Err(error) = session_bundle::copy_bundle(
+                read_paths,
+                &source_path,
+                &operation.source.session_id,
+                paths,
+                &target_body,
                 &operation.target.session_id,
             ) {
                 fail_operation(paths, &mut operation, &error);
@@ -10049,5 +10648,704 @@ mod tests {
             recovery.needs_recovery[0].reason
         );
         assert_eq!(body_bytes(&env, &target_id), target_before);
+    }
+
+    // --- 会话完整包 / 工作区绑定 / 修复相关回归测试 ---
+
+    fn create_bundle_schema(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE spaces (
+                id TEXT PRIMARY KEY, user_id TEXT, device_id TEXT, name TEXT,
+                primary_folder_path TEXT, create_folder_path TEXT, pinned INTEGER,
+                status TEXT, deleted_at INTEGER, created_at INTEGER, updated_at INTEGER,
+                source_kind TEXT
+            );
+            CREATE TABLE space_folders (
+                space_id TEXT, path TEXT, sort_order INTEGER,
+                PRIMARY KEY (space_id, path)
+            );
+            CREATE TABLE session_usage (session_id TEXT PRIMARY KEY, used INTEGER, size INTEGER);
+            CREATE TABLE session_turn_interruptions (
+                session_id TEXT, request_id TEXT, interrupted_at INTEGER,
+                PRIMARY KEY (session_id, request_id)
+            );
+            CREATE TABLE session_model_switch_events (
+                id TEXT PRIMARY KEY, session_id TEXT, user_id TEXT, model TEXT
+            );",
+        )
+        .unwrap();
+    }
+
+    fn bundle_body_for(paths: &SessionPaths, cid: &str) -> String {
+        let output = paths
+            .projects_dir()
+            .join("ws-a")
+            .join(cid)
+            .join("tool-results")
+            .join("out.txt");
+        format!(
+            "{}\n{}\n",
+            json!({
+                "type": "user",
+                "sessionId": cid,
+                "text": "查看工具输出",
+                "persistedOutputPath": output.to_string_lossy(),
+            }),
+            json!({"type": "assistant", "sessionId": cid, "text": "完成"}),
+        )
+    }
+
+    fn bundle_body(env: &Env, cid: &str) -> String {
+        bundle_body_for(&env.paths, cid)
+    }
+
+    fn write_sidecars(paths: &SessionPaths, body_path: &Path, cid: &str) {
+        let project_dir = body_path.parent().unwrap();
+        let session_dir = project_dir.join(cid);
+        std::fs::create_dir_all(session_dir.join("tool-results")).unwrap();
+        std::fs::write(
+            session_dir.join("tool-results").join("out.txt"),
+            format!("tool output {cid}"),
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join(format!("{cid}.file-rollback.ndjson")),
+            format!("{{\"requestId\":\"req-{cid}\"}}\n"),
+        )
+        .unwrap();
+        let workspace_dir = paths.data_root.join("workspace/sessions").join(cid);
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        std::fs::write(workspace_dir.join("snapshot.txt"), "snapshot").unwrap();
+        let history_dir = paths.data_root.join("file-history").join(cid);
+        std::fs::create_dir_all(&history_dir).unwrap();
+        std::fs::write(history_dir.join("hist.txt"), "history").unwrap();
+        for (relative, content) in [
+            (
+                format!("changes-index/{cid}.json"),
+                format!("{{\"id\":\"{cid},req-1\",\"conversationId\":\"{cid}\"}}"),
+            ),
+            (
+                format!("changes-detail/{cid}/cd.json"),
+                format!("{{\"change\":{{\"id\":\"{cid},req-1\"}},\"conversationId\":\"{cid}\"}}"),
+            ),
+            (
+                format!("artifact-index/{cid}.json"),
+                format!("{{\"ownerConversationId\":\"{cid}\"}}"),
+            ),
+            (
+                format!("file-tree-manifests/{cid}.json"),
+                "{\"req-1\":{\"files\":[]}}".to_string(),
+            ),
+            (
+                format!("user-display/{cid}.json"),
+                "{\"req-1\":true}".to_string(),
+            ),
+        ] {
+            let path = paths.data_root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+    }
+
+    fn bundle_env(name: &str) -> Env {
+        let env = Env::new(name);
+        env.create_db();
+        env.create_edge_db(WbVariant::Cn);
+        env.set_login("uid-a");
+        {
+            let conn = Connection::open(env.paths.workbuddy_db()).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN space_id TEXT;
+                 ALTER TABLE sessions ADD COLUMN status TEXT;
+                 ALTER TABLE sessions ADD COLUMN transport TEXT;
+                 ALTER TABLE sessions ADD COLUMN last_activity_at INTEGER;
+                 ALTER TABLE sessions ADD COLUMN unread INTEGER;",
+            )
+            .unwrap();
+            create_bundle_schema(&conn);
+            conn.execute_batch(
+                "INSERT INTO spaces (id, user_id, device_id, name, primary_folder_path, create_folder_path, pinned, status, deleted_at, created_at, updated_at, source_kind)
+                 VALUES ('space-src', 'uid-a', 'dev', '项目', '/ws/project', '/auto/a', 0, 'active', -1, 100, 100, 'user'),
+                        ('space-target', 'uid-b', 'dev', '项目', '/ws/project', '/auto/b', 0, 'active', -1, 100, 100, 'user');
+                 INSERT INTO space_folders (space_id, path, sort_order) VALUES ('space-src', '/ws/project', 0), ('space-target', '/ws/project', 0);
+                 INSERT INTO sessions (id, user_id, title, custom_title, cwd, created_at, updated_at, deleted_at, is_playground, space_id, status, transport, last_activity_at, unread)
+                 VALUES ('sess-1', 'uid-a', '标题一', NULL, '/ws/project', 1000, 2000, NULL, 0, 'space-src', 'working', 'cloud', 1500, 3);
+                 INSERT INTO session_usage (session_id, used, size) VALUES ('sess-1', 42, 512);
+                 INSERT INTO session_turn_interruptions (session_id, request_id, interrupted_at) VALUES ('sess-1', 'req-1', 2000);
+                 INSERT INTO session_model_switch_events (id, session_id, user_id, model) VALUES ('evt-src', 'sess-1', 'uid-a', 'model-a');",
+            )
+            .unwrap();
+        }
+        let body = bundle_body(&env, "sess-1");
+        let body_path = env.add_body("sess-1", &body);
+        write_sidecars(&env.paths, &body_path, "sess-1");
+        env
+    }
+
+    #[test]
+    fn copy_carries_bundle_space_binding_and_normalizes_row() {
+        let env = bundle_env("bundle-copy");
+        let report = copy(&env, "uid-b", &["sess-1"]);
+        let new_id = env.first_copy_id(&report);
+
+        // 正文内嵌路径改写为目标会话目录。
+        let target_body = std::fs::read_to_string(env.body_path(&new_id)).unwrap();
+        let expected_output = env
+            .paths
+            .projects_dir()
+            .join("ws-a")
+            .join(&new_id)
+            .join("tool-results")
+            .join("out.txt");
+        assert!(
+            target_body.contains(&expected_output.to_string_lossy().to_string()),
+            "{target_body}"
+        );
+
+        // 完整包：tool-results / subagents 目录、回滚、工作区快照、变更与产物索引全部复制并按 cid 改写。
+        let project_dir = env.paths.projects_dir().join("ws-a");
+        assert_eq!(
+            std::fs::read_to_string(project_dir.join(&new_id).join("tool-results/out.txt"))
+                .unwrap(),
+            format!("tool output {new_id}")
+        );
+        assert!(project_dir
+            .join(format!("{new_id}.file-rollback.ndjson"))
+            .is_file());
+        assert!(env
+            .paths
+            .data_root
+            .join("workspace/sessions")
+            .join(&new_id)
+            .join("snapshot.txt")
+            .is_file());
+        assert!(env
+            .paths
+            .data_root
+            .join("file-history")
+            .join(&new_id)
+            .join("hist.txt")
+            .is_file());
+        for (relative, needle) in [
+            (
+                format!("changes-index/{new_id}.json"),
+                format!("\"{new_id},req-1\""),
+            ),
+            (
+                format!("changes-detail/{new_id}/cd.json"),
+                format!("\"conversationId\":\"{new_id}\""),
+            ),
+            (
+                format!("artifact-index/{new_id}.json"),
+                format!("\"ownerConversationId\":\"{new_id}\""),
+            ),
+        ] {
+            let text = std::fs::read_to_string(env.paths.data_root.join(relative)).unwrap();
+            assert!(text.contains(&needle), "{text}");
+        }
+        assert!(!env
+            .paths
+            .data_root
+            .join("file-tree-manifests")
+            .join(format!("{new_id}.json"))
+            .read_to_string_contains("sess-1"));
+
+        // 数据库行规范化 + 复用目标账号已有同路径空间。
+        let conn = Connection::open(env.paths.workbuddy_db()).unwrap();
+        let row = conn
+            .query_row(
+                "SELECT space_id, status, transport, last_activity_at, unread, deleted_at FROM sessions WHERE id = ?1 AND user_id = 'uid-b'",
+                [&new_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row.0, "space-target");
+        assert_eq!(row.1, "completed");
+        assert_eq!(row.2, "local");
+        assert!(row.3 > 1500);
+        assert_eq!(row.4, 0);
+        assert_eq!(row.5, None);
+        let space_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM spaces", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(space_count, 2, "已有同路径空间时不应重复创建");
+
+        // 每会话辅助表同步到目标会话。
+        let usage: i64 = conn
+            .query_row(
+                "SELECT used FROM session_usage WHERE session_id = ?1",
+                [&new_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(usage, 42);
+        let interruptions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_turn_interruptions WHERE session_id = ?1",
+                [&new_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(interruptions, 1);
+        let (event_id, event_uid): (String, String) = conn
+            .query_row(
+                "SELECT id, user_id FROM session_model_switch_events WHERE session_id = ?1",
+                [&new_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_ne!(event_id, "evt-src");
+        assert_eq!(event_uid, "uid-b");
+    }
+
+    #[test]
+    fn copy_clones_target_space_when_no_matching_workspace_exists() {
+        let env = bundle_env("bundle-clone-space");
+        {
+            let conn = Connection::open(env.paths.workbuddy_db()).unwrap();
+            conn.execute(
+                "UPDATE spaces SET primary_folder_path = '/ws/target-only' WHERE id = 'space-target'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE space_folders SET path = '/ws/target-only' WHERE space_id = 'space-target'",
+                [],
+            )
+            .unwrap();
+        }
+        let report = copy(&env, "uid-b", &["sess-1"]);
+        let new_id = env.first_copy_id(&report);
+        let conn = Connection::open(env.paths.workbuddy_db()).unwrap();
+        let (space_id, path): (String, String) = conn
+            .query_row(
+                "SELECT s.space_id, sp.primary_folder_path FROM sessions s JOIN spaces sp ON sp.id = s.space_id WHERE s.id = ?1",
+                [&new_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_ne!(space_id, "space-target");
+        assert_eq!(path, "/ws/project");
+        let owner: String = conn
+            .query_row(
+                "SELECT user_id FROM spaces WHERE id = ?1",
+                [&space_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, "uid-b");
+        let folders: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM space_folders WHERE space_id = ?1 AND path = '/ws/project'",
+                [&space_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(folders, 1);
+    }
+
+    trait ReadToStringContains {
+        fn read_to_string_contains(&self, needle: &str) -> bool;
+    }
+    impl ReadToStringContains for PathBuf {
+        fn read_to_string_contains(&self, needle: &str) -> bool {
+            std::fs::read_to_string(self)
+                .map(|text| text.contains(needle))
+                .unwrap_or(false)
+        }
+    }
+
+    #[test]
+    fn deleted_at_negative_rows_are_active_like_workbuddy_client() {
+        let env = Env::new("deleted-negative");
+        env.create_db_with_status();
+        env.create_edge_db(WbVariant::Cn);
+        env.set_login("uid-a");
+        env.add_session("sess-live", "uid-a", "存活");
+        {
+            let conn = Connection::open(env.paths.workbuddy_db()).unwrap();
+            conn.execute(
+                "UPDATE sessions SET deleted_at = -1 WHERE id = 'sess-live'",
+                [],
+            )
+            .unwrap();
+        }
+        env.add_body("sess-live", &body_text("sess-live"));
+        let listed = list_sessions_for_user_at(&env.paths, "uid-a");
+        let listed_items = listed.as_array().unwrap();
+        assert_eq!(listed_items.len(), 1);
+        assert_eq!(listed_items[0]["id"], "sess-live");
+        let member = LinkMember {
+            member_id: "m-live".to_string(),
+            account_id: Some("acc-uid-a".to_string()),
+            uid: "uid-a".to_string(),
+            variant: Some(WbVariant::Cn),
+            session_id: "sess-live".to_string(),
+            state: MemberState::Active,
+            linked_at: 1,
+            last_synced_at: None,
+        };
+        assert!(member_row_owned_by(&env.paths, &member));
+        assert_eq!(
+            read_member_status(&env.paths, "sess-live").unwrap(),
+            SessionStatus::Present(Some("Pending".to_string()))
+        );
+    }
+
+    #[test]
+    fn repair_linked_session_restores_bundle_and_workspace_binding() {
+        let env = bundle_env("bundle-repair");
+        let report = copy(&env, "uid-b", &["sess-1"]);
+        let new_id = env.first_copy_id(&report);
+        let group_id = env.store().groups[0].id.clone();
+
+        // 构造旧版本复制留下的残缺现场：缺附属数据、空间指向源账号、目标空间被删除。
+        let target_body_path = env.body_path(&new_id);
+        let body_before = std::fs::read(&target_body_path).unwrap();
+        std::fs::remove_dir_all(env.paths.projects_dir().join("ws-a").join(&new_id)).unwrap();
+        std::fs::remove_file(
+            env.paths
+                .projects_dir()
+                .join("ws-a")
+                .join(format!("{new_id}.file-rollback.ndjson")),
+        )
+        .unwrap();
+        for relative in [
+            format!("workspace/sessions/{new_id}"),
+            format!("file-history/{new_id}"),
+            format!("changes-index/{new_id}.json"),
+            format!("changes-detail/{new_id}"),
+            format!("artifact-index/{new_id}.json"),
+            format!("file-tree-manifests/{new_id}.json"),
+            format!("user-display/{new_id}.json"),
+        ] {
+            let path = env.paths.data_root.join(relative);
+            if path.is_dir() {
+                std::fs::remove_dir_all(path).unwrap();
+            } else if path.exists() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        {
+            let conn = Connection::open(env.paths.workbuddy_db()).unwrap();
+            conn.execute(
+                "UPDATE sessions SET space_id = 'space-src' WHERE id = ?1",
+                [&new_id],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM spaces WHERE id = 'space-target'", [])
+                .unwrap();
+        }
+
+        // 预览应报告问题。
+        let preview =
+            session_links_preview_at(&env.paths, WbVariant::Cn, &env.target("uid-b")).unwrap();
+        assert_eq!(preview["groups"][0]["needsRepair"], true);
+        let issues = preview["groups"][0]["bundleIssues"].as_array().unwrap();
+        assert!(
+            issues.iter().any(|value| value == "workspace"),
+            "{issues:?}"
+        );
+        assert!(
+            issues.iter().any(|value| value == "sessionDir"),
+            "{issues:?}"
+        );
+
+        let outcome = repair_linked_session_at(
+            &env.paths(),
+            WbVariant::Cn,
+            &env.target("uid-a"),
+            &env.paths(),
+            WbVariant::Cn,
+            &env.target("uid-b"),
+            &group_id,
+            |_| false,
+            |_| env.paths(),
+        )
+        .unwrap();
+        assert_eq!(outcome["alreadyOk"], false);
+        assert_eq!(outcome["workspaceFixed"], true);
+        assert!(outcome["repaired"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "workspace"));
+        assert_eq!(std::fs::read(&target_body_path).unwrap(), body_before);
+
+        let conn = Connection::open(env.paths.workbuddy_db()).unwrap();
+        let (space_id, owner, path): (String, String, String) = conn
+            .query_row(
+                "SELECT s.space_id, sp.user_id, sp.primary_folder_path FROM sessions s JOIN spaces sp ON sp.id = s.space_id WHERE s.id = ?1",
+                [&new_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(owner, "uid-b");
+        assert_eq!(path, "/ws/project");
+        assert_ne!(space_id, "space-src");
+        let project_dir = env.paths.projects_dir().join("ws-a");
+        assert_eq!(
+            std::fs::read_to_string(project_dir.join(&new_id).join("tool-results/out.txt"))
+                .unwrap(),
+            format!("tool output {new_id}")
+        );
+        assert!(project_dir
+            .join(format!("{new_id}.file-rollback.ndjson"))
+            .is_file());
+        assert!(env
+            .paths
+            .data_root
+            .join("workspace/sessions")
+            .join(&new_id)
+            .join("snapshot.txt")
+            .is_file());
+        let backup = outcome["backup"].as_str().unwrap();
+        assert!(Path::new(backup).join("repair-manifest.json").is_file());
+        assert!(Path::new(backup).join("workbuddy.db").is_file());
+    }
+
+    #[test]
+    fn cross_variant_sync_rewrites_paths_and_copies_bundle_changes() {
+        let env = CrossEnv::new("bundle-cross-sync");
+        let extra = ",
+            space_id TEXT, status TEXT, transport TEXT, last_activity_at INTEGER, unread INTEGER";
+        env.create_db(WbVariant::Cn, extra);
+        env.create_edge_db(WbVariant::Cn);
+        env.create_db(WbVariant::Ai, extra);
+        env.create_edge_db(WbVariant::Ai);
+        for variant in [WbVariant::Cn, WbVariant::Ai] {
+            let conn = Connection::open(env.paths(variant).workbuddy_db()).unwrap();
+            create_bundle_schema(&conn);
+        }
+        {
+            let cn = Connection::open(env.paths(WbVariant::Cn).workbuddy_db()).unwrap();
+            cn.execute_batch(
+                "INSERT INTO spaces (id, user_id, device_id, name, primary_folder_path, create_folder_path, pinned, status, deleted_at, created_at, updated_at, source_kind)
+                 VALUES ('ai-space-src', 'uid-a', 'dev', '项目', '/ws/project', '/auto/cn', 0, 'active', -1, 100, 100, 'user');
+                 INSERT INTO space_folders (space_id, path, sort_order) VALUES ('ai-space-src', '/ws/project', 0);
+                 INSERT INTO sessions (id, user_id, title, custom_title, cwd, created_at, updated_at, deleted_at, is_playground, space_id, status, transport, last_activity_at, unread)
+                 VALUES ('sess-1', 'uid-a', '标题', NULL, '/ws/project', 1000, 2000, NULL, 0, 'ai-space-src', 'working', 'cloud', 1500, 0);
+                 INSERT INTO session_usage (session_id, used, size) VALUES ('sess-1', 42, 512);",
+            )
+            .unwrap();
+            let ai = Connection::open(env.paths(WbVariant::Ai).workbuddy_db()).unwrap();
+            ai.execute_batch(
+                "INSERT INTO spaces (id, user_id, device_id, name, primary_folder_path, create_folder_path, pinned, status, deleted_at, created_at, updated_at, source_kind)
+                 VALUES ('ai-space-target', 'uid-b', 'dev', '项目', '/ws/project', '/auto/ai', 0, 'active', -1, 100, 100, 'user');
+                 INSERT INTO space_folders (space_id, path, sort_order) VALUES ('ai-space-target', '/ws/project', 0);",
+            )
+            .unwrap();
+        }
+        let cn_body = bundle_body_for(&env.paths(WbVariant::Cn), "sess-1");
+        std::fs::write(env.body_path(WbVariant::Cn, "sess-1"), &cn_body).unwrap();
+        write_sidecars(
+            &env.paths(WbVariant::Cn),
+            &env.body_path(WbVariant::Cn, "sess-1"),
+            "sess-1",
+        );
+        let report = cross_copy(
+            &env,
+            WbVariant::Cn,
+            "uid-a",
+            WbVariant::Ai,
+            "uid-b",
+            &["sess-1"],
+        );
+        let new_id = report["copied"][0]["newId"].as_str().unwrap().to_string();
+        let ai_body_path = env.body_path(WbVariant::Ai, &new_id);
+        let copied_body = std::fs::read_to_string(&ai_body_path).unwrap();
+        let expected_output = env
+            .paths(WbVariant::Ai)
+            .projects_dir()
+            .join("ws-a")
+            .join(&new_id)
+            .join("tool-results")
+            .join("out.txt");
+        assert!(
+            copied_body.contains(&expected_output.to_string_lossy().to_string()),
+            "{copied_body}"
+        );
+        assert!(!copied_body.contains("cn-data"));
+
+        // 源追加一条记录并更新 tool-results；预览应提供 fastForward 且报告附属内容待更新。
+        let appended = format!(
+            "{}{}\n",
+            std::fs::read_to_string(env.body_path(WbVariant::Cn, "sess-1")).unwrap(),
+            json!({"type": "assistant", "sessionId": "sess-1", "text": "新增"})
+        );
+        std::fs::write(env.body_path(WbVariant::Cn, "sess-1"), &appended).unwrap();
+        let source_tool = env
+            .paths(WbVariant::Cn)
+            .projects_dir()
+            .join("ws-a/sess-1/tool-results/out.txt");
+        std::fs::write(&source_tool, "updated output sess-1").unwrap();
+        std::fs::write(source_tool.parent().unwrap().join("new.txt"), "new sess-1").unwrap();
+        {
+            let cn = Connection::open(env.paths(WbVariant::Cn).workbuddy_db()).unwrap();
+            cn.execute(
+                "UPDATE session_usage SET used = 99 WHERE session_id = 'sess-1'",
+                [],
+            )
+            .unwrap();
+        }
+        let cn_paths = env.paths(WbVariant::Cn);
+        let ai_paths = env.paths(WbVariant::Ai);
+        let source_acc = json!({"id": "acc-uid-a", "uid": "uid-a", "variant": "cn"});
+        let target_acc = json!({"id": "acc-uid-b", "uid": "uid-b", "variant": "ai"});
+        let preview = session_links_preview_cross_at(
+            &cn_paths,
+            WbVariant::Cn,
+            &source_acc,
+            &ai_paths,
+            WbVariant::Ai,
+            &target_acc,
+            |variant| env.paths(variant),
+        )
+        .unwrap();
+        let item = &preview["groups"][0];
+        assert_eq!(item["verdict"], "fastForward");
+        assert_eq!(item["needsRepair"], true);
+        let group_id = item["groupId"].as_str().unwrap().to_string();
+        let selection = SyncSelection {
+            group_id: group_id.clone(),
+            preview_token: item["previewToken"].as_str().unwrap().to_string(),
+            mode: SyncMode::FastForward,
+        };
+        let sync = sync_sessions_cross_at(
+            &cross_side(&cn_paths, WbVariant::Cn, "uid-a"),
+            &cross_side(&ai_paths, WbVariant::Ai, "uid-b"),
+            &[selection],
+            |_| false,
+            |variant| env.paths(variant),
+        )
+        .unwrap();
+        assert!(sync["errors"].as_array().unwrap().is_empty(), "{sync}");
+        let synced_body = std::fs::read_to_string(&ai_body_path).unwrap();
+        assert!(synced_body.contains("新增"));
+        assert!(!synced_body.contains("cn-data"));
+        let target_tool_dir = ai_paths
+            .projects_dir()
+            .join("ws-a")
+            .join(&new_id)
+            .join("tool-results");
+        assert_eq!(
+            std::fs::read_to_string(target_tool_dir.join("out.txt")).unwrap(),
+            format!("updated output {new_id}")
+        );
+        assert_eq!(
+            std::fs::read_to_string(target_tool_dir.join("new.txt")).unwrap(),
+            format!("new {new_id}")
+        );
+        let ai_conn = Connection::open(ai_paths.workbuddy_db()).unwrap();
+        let (space_id, last_activity, used): (String, i64, i64) = ai_conn
+            .query_row(
+                "SELECT s.space_id, s.last_activity_at, u.used FROM sessions s JOIN session_usage u ON u.session_id = s.id WHERE s.id = ?1",
+                [&new_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(space_id, "ai-space-target");
+        assert!(last_activity > 1500);
+        assert_eq!(used, 99);
+        let after = session_links_preview_cross_at(
+            &cn_paths,
+            WbVariant::Cn,
+            &source_acc,
+            &ai_paths,
+            WbVariant::Ai,
+            &target_acc,
+            |variant| env.paths(variant),
+        )
+        .unwrap();
+        assert_eq!(after["groups"][0]["verdict"], "identical");
+        assert_eq!(after["groups"][0]["needsRepair"], false);
+
+        // 模拟旧版跨档复制遗留现场：正文路径仍指向来源数据根、附属缺失、space_id 悬空。
+        let broken_body = synced_body.replace("ai-data", "cn-data");
+        std::fs::write(&ai_body_path, broken_body).unwrap();
+        std::fs::remove_dir_all(ai_paths.projects_dir().join("ws-a").join(&new_id)).unwrap();
+        std::fs::remove_dir_all(ai_paths.data_root.join("workspace/sessions").join(&new_id))
+            .unwrap();
+        {
+            let conn = Connection::open(ai_paths.workbuddy_db()).unwrap();
+            conn.execute(
+                "UPDATE sessions SET space_id = 'ai-space-src' WHERE id = ?1",
+                [&new_id],
+            )
+            .unwrap();
+        }
+        let broken_preview = session_links_preview_cross_at(
+            &cn_paths,
+            WbVariant::Cn,
+            &source_acc,
+            &ai_paths,
+            WbVariant::Ai,
+            &target_acc,
+            |variant| env.paths(variant),
+        )
+        .unwrap();
+        assert_eq!(broken_preview["groups"][0]["needsRepair"], true);
+        let broken_issues = broken_preview["groups"][0]["bundleIssues"]
+            .as_array()
+            .unwrap();
+        assert!(
+            broken_issues.iter().any(|value| value == "bodyPaths"),
+            "{broken_issues:?}"
+        );
+        assert!(broken_issues.iter().any(|value| value == "workspace"));
+        let repaired = repair_linked_session_at(
+            &cn_paths,
+            WbVariant::Cn,
+            &source_acc,
+            &ai_paths,
+            WbVariant::Ai,
+            &target_acc,
+            &group_id,
+            |_| false,
+            |variant| env.paths(variant),
+        )
+        .unwrap();
+        assert_eq!(repaired["alreadyOk"], false);
+        assert_eq!(repaired["workspaceFixed"], true);
+        assert_eq!(repaired["bodyPathsFixed"], true);
+        let repaired_body = std::fs::read_to_string(&ai_body_path).unwrap();
+        assert!(repaired_body.contains("ai-data"));
+        assert!(!repaired_body.contains("cn-data"));
+        assert!(ai_paths
+            .projects_dir()
+            .join("ws-a")
+            .join(&new_id)
+            .join("tool-results/out.txt")
+            .is_file());
+        let ai_conn = Connection::open(ai_paths.workbuddy_db()).unwrap();
+        let repaired_space: String = ai_conn
+            .query_row(
+                "SELECT space_id FROM sessions WHERE id = ?1",
+                [&new_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(repaired_space, "ai-space-target");
+        let converged = session_links_preview_cross_at(
+            &cn_paths,
+            WbVariant::Cn,
+            &source_acc,
+            &ai_paths,
+            WbVariant::Ai,
+            &target_acc,
+            |variant| env.paths(variant),
+        )
+        .unwrap();
+        assert_eq!(converged["groups"][0]["verdict"], "identical");
+        assert_eq!(converged["groups"][0]["needsRepair"], false);
     }
 }

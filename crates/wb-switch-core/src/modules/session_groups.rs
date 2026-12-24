@@ -177,6 +177,68 @@ pub fn preview_pair(
     preview_resolved_pair(client, scope, &context)
 }
 
+/// 修复一对 WorkBuddy 关联成员的缺失工作区绑定 / 会话完整包（不改正文、不改基线）。
+pub fn repair_pair(
+    client: SessionClient,
+    scope: Option<WbVariant>,
+    group_id: &str,
+    source_member_id: &str,
+    target_member_id: &str,
+) -> Result<Value, String> {
+    let context = resolve_pair(client, scope, group_id, source_member_id, target_member_id)?;
+    if client != SessionClient::Workbuddy {
+        return Err("当前客户端不支持修复会话附属数据".to_string());
+    }
+    // 目标账号是当前登录且客户端在运行：核心写入会拒绝，先关闭目标档位，修复后重新打开。
+    let target_variant = account::variant_of(&context.target_account);
+    let mut closed = Vec::new();
+    if running_target_needs_restart(target_variant, &context.target.uid) {
+        if let Err(error) = process::close_workbuddy(target_variant, 20) {
+            return Err(format!(
+                "关闭 {}失败：{error}",
+                workbuddy_variant_label(target_variant)
+            ));
+        }
+        closed.push(target_variant);
+    }
+    let result = session::repair_linked_session(
+        &context.source_account,
+        &context.target_account,
+        &context.group.id,
+    );
+    let reopen_errors = reopen_workbuddy_variants(&closed);
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => {
+            let suffix = if reopen_errors.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "；此前关闭的客户端重新打开失败：{}",
+                    reopen_errors.join("；")
+                )
+            };
+            return Err(format!("{error}{suffix}"));
+        }
+    };
+    Ok(json!({
+        "client": client.as_str(),
+        "variantScope": scope.map(WbVariant::as_str),
+        "groupId": context.group.id,
+        "sourceMemberId": context.source.member_id,
+        "targetMemberId": context.target.member_id,
+        "issues": report.get("issues").cloned().unwrap_or(json!([])),
+        "repaired": report.get("repaired").cloned().unwrap_or(json!([])),
+        "bundleKinds": report.get("bundleKinds").cloned().unwrap_or(json!([])),
+        "workspaceFixed": report.get("workspaceFixed").cloned().unwrap_or(json!(false)),
+        "bodyPathsFixed": report.get("bodyPathsFixed").cloned().unwrap_or(json!(false)),
+        "backup": report.get("backup").cloned().unwrap_or(Value::Null),
+        "alreadyOk": report.get("alreadyOk").cloned().unwrap_or(json!(false)),
+        "restartedVariants": closed.iter().map(|variant| variant.as_str()).collect::<Vec<_>>(),
+        "reopenError": if reopen_errors.is_empty() { Value::Null } else { json!(reopen_errors.join("；")) },
+    }))
+}
+
 /// Sync one explicit pair. The existing kernel revalidates the namespace/group/member/content token.
 #[allow(clippy::too_many_arguments)] // 参数都是本次同步的显式输入（与 rotate.rs 同口径）
 pub fn sync_pair(
@@ -1079,6 +1141,8 @@ fn preview_resolved_pair(
         "reason": preview.get("reason").cloned().unwrap_or(json!("无法确认")),
         "recordCount": preview.get("recordCount").cloned().unwrap_or(Value::Null),
         "extraTargetCount": preview.get("extraB").cloned().unwrap_or(json!(0)),
+        "bundleIssues": preview.get("bundleIssues").cloned().unwrap_or(json!([])),
+        "needsRepair": preview.get("needsRepair").cloned().unwrap_or(json!(false)),
     }))
 }
 
@@ -2367,7 +2431,7 @@ mod tests {
                 .push(crate::modules::session_link::PairBase {
                     member_ids: [first, second],
                     baseline_ref: ref_name.to_string(),
-                    normalization_version: 1,
+                    normalization_version: session_link::NORMALIZATION_VERSION,
                 });
         }
         store.seed(vec![group]);
@@ -2417,7 +2481,7 @@ mod tests {
                 .push(crate::modules::session_link::PairBase {
                     member_ids: [first, second],
                     baseline_ref: ref_name.to_string(),
-                    normalization_version: 1,
+                    normalization_version: session_link::NORMALIZATION_VERSION,
                 });
         }
         store.seed(vec![group]);
@@ -2522,7 +2586,7 @@ mod tests {
             .push(crate::modules::session_link::PairBase {
                 member_ids: [first, second],
                 baseline_ref: "base-ab".to_string(),
-                normalization_version: 1,
+                normalization_version: session_link::NORMALIZATION_VERSION,
             });
         store.seed(vec![
             group,
