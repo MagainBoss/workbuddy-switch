@@ -64,7 +64,7 @@ fn path_variants(path: &Path) -> Vec<String> {
         double_fwd,
         forward,
     ];
-    variants.sort_by(|a, b| b.len().cmp(&a.len()));
+    variants.sort_by_key(|a| std::cmp::Reverse(a.len()));
     variants
 }
 
@@ -1025,7 +1025,7 @@ pub(crate) fn resolve_space_binding(
     )?
     .into_iter()
     .next()
-    .filter(|space| space.text("user_id") == Some(source_uid.as_ref()) && space_is_active(space));
+    .filter(|space| space.text("user_id") == Some(source_uid) && space_is_active(space));
     let Some(source_space) = source_space else {
         return Ok(if clear_invalid_source {
             SpaceBinding::Clear
@@ -1223,7 +1223,7 @@ pub(crate) fn target_space_ready(
             Ok(current
                 .as_deref()
                 .map(str::trim)
-                .map_or(true, |value| value.is_empty() || value == "-1"))
+                .is_none_or(|value| value.is_empty() || value == "-1"))
         }
         SpaceBinding::Existing { target_space_id } => {
             let current = read_space_id(target_conn, target_cid)?;
@@ -1256,12 +1256,9 @@ fn copy_session_scoped_rows(
     for row in rows {
         let mut overrides: Vec<(&str, DbScalar)> =
             vec![("session_id", DbScalar::Text(target_cid.to_string()))];
-        match table {
-            "session_model_switch_events" => {
-                overrides.push(("id", DbScalar::Text(uuid::Uuid::new_v4().to_string())));
-                overrides.push(("user_id", DbScalar::Text(target_uid.to_string())));
-            }
-            _ => {}
+        if table == "session_model_switch_events" {
+            overrides.push(("id", DbScalar::Text(uuid::Uuid::new_v4().to_string())));
+            overrides.push(("user_id", DbScalar::Text(target_uid.to_string())));
         }
         insert_row(target_conn, table, &row, &overrides, "OR REPLACE")?;
     }

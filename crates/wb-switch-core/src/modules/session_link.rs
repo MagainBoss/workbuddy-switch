@@ -54,7 +54,7 @@ fn is_unescaped_quote(bytes: &[u8], index: usize) -> bool {
         backslashes += 1;
         cursor -= 1;
     }
-    backslashes % 2 == 0
+    backslashes.is_multiple_of(2)
 }
 
 /// 把正文里指向当前会话目录的绝对路径前缀归一化：
@@ -94,7 +94,7 @@ fn canonicalize_session_dirs(line: &str, own_session_id: &str) -> String {
                 !segment.contains('"') && !segment.contains('\n') && !segment.contains('\r');
             if before_ok && after_ok && segment_ok {
                 // 回退到 JSON 字符串起点（未转义引号）或换行处，连同文本前缀一起归一化。
-                let mut start = before_ok.then_some(found).unwrap_or(0);
+                let mut start = if before_ok { found } else { 0 };
                 while start > 0 {
                     start -= 1;
                     if is_unescaped_quote(bytes, start) || matches!(bytes[start], b'\n' | b'\r') {

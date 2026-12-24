@@ -2428,7 +2428,7 @@ fn preview_bundle_issues(
         open_db(&source_paths.workbuddy_db(), true),
         open_db(&target_paths.workbuddy_db(), true),
     ) {
-        match session_bundle::target_space_ready(
+        if let Ok(false) = session_bundle::target_space_ready(
             &source_conn,
             &source_member.session_id,
             &source_member.uid,
@@ -2436,8 +2436,7 @@ fn preview_bundle_issues(
             &target_member.uid,
             &target_member.session_id,
         ) {
-            Ok(false) => issues.push("workspace".to_string()),
-            _ => {}
+            issues.push("workspace".to_string());
         }
     }
     issues.extend(session_bundle::bundle_issues(
@@ -3817,6 +3816,7 @@ struct StatusChange<'a> {
 ///
 /// 正文同步还写入 `last_activity_at`（侧栏排序依据）、工作区绑定与每会话辅助表；
 /// sessionId、标题与 custom_title 必须与覆盖前一致（R4）。
+#[allow(clippy::too_many_arguments)] // 与 rotate.rs 同口径：参数都是本次同步的显式输入
 fn update_target_session_row(
     paths: &SessionPaths,
     target: &OperationMember,
