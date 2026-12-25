@@ -249,17 +249,6 @@ pub fn register_copied_sessions_in(
     register_copied_sessions_inner(spec, root, paths, variant, report, false)
 }
 
-/// IDE 两侧共用一份关联表时的登记：只复用同 `variant` 的组，不并入另一档已有的组。
-pub(crate) fn register_copied_sessions_isolated(
-    spec: SessionStoreSpec,
-    root: &Path,
-    paths: &SessionPaths,
-    variant: WbVariant,
-    report: &Value,
-) -> Vec<Value> {
-    register_copied_sessions_inner(spec, root, paths, variant, report, true)
-}
-
 fn register_copied_sessions_inner(
     spec: SessionStoreSpec,
     root: &Path,
@@ -507,18 +496,6 @@ pub fn links_preview_in(
     target_acc: &Value,
 ) -> Result<Value, String> {
     links_preview_in_filtered(spec, root, paths, source_uid, target_acc, None)
-}
-
-/// IDE 共用关联表时的预览：只列出 `variant` 与当前档位一致的组。
-pub(crate) fn links_preview_in_for_variant(
-    spec: SessionStoreSpec,
-    root: &Path,
-    paths: &SessionPaths,
-    source_uid: &str,
-    target_acc: &Value,
-    variant: WbVariant,
-) -> Result<Value, String> {
-    links_preview_in_filtered(spec, root, paths, source_uid, target_acc, Some(variant))
 }
 
 fn links_preview_in_filtered(
@@ -836,27 +813,6 @@ pub fn sync_selected_in(
     selections: &[SyncSelection],
 ) -> Result<Value, String> {
     sync_selected_in_filtered(spec, root, paths, source_uid, target_acc, selections, None)
-}
-
-/// IDE 共用关联表时的同步：拒绝另一档位的组（即使成员 uid 碰巧相同）。
-pub(crate) fn sync_selected_in_for_variant(
-    spec: SessionStoreSpec,
-    root: &Path,
-    paths: &SessionPaths,
-    source_uid: &str,
-    target_acc: &Value,
-    selections: &[SyncSelection],
-    variant: WbVariant,
-) -> Result<Value, String> {
-    sync_selected_in_filtered(
-        spec,
-        root,
-        paths,
-        source_uid,
-        target_acc,
-        selections,
-        Some(variant),
-    )
 }
 
 fn sync_selected_in_filtered(

@@ -268,12 +268,16 @@ mod tests {
     // on every turn.
     #[test]
     fn install_replaces_the_pre_windows_single_quote_hook() {
-        let home = std::env::temp_dir().join(format!("integrations-legacy-{}", uuid::Uuid::new_v4()));
+        let home =
+            std::env::temp_dir().join(format!("integrations-legacy-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(home.join(".codebuddy")).unwrap();
         let c = Collector::new(home.clone()).unwrap();
         let file = files(&c, "codebuddy-ide")[0].clone();
         let dead = super::super::legacy_hook_command(&binary(&c), &c.home, "codebuddy-ide", None);
-        assert!(dead.starts_with('\''), "fixture must reproduce the old spelling");
+        assert!(
+            dead.starts_with('\''),
+            "fixture must reproduce the old spelling"
+        );
         atomic_json(
             &file,
             &json!({"hooks":{
@@ -334,7 +338,11 @@ mod tests {
         assert_eq!(get(&restarted)["sources"][0]["status"], "installed");
         let codex_hooks = read(&home.join(".codex/hooks.json")).unwrap();
         for event in CODEX_EVENTS {
-            assert_eq!(codex_hooks["hooks"][event][0]["hooks"][0]["async"], Value::Null, "{event} must complete before Codex leaves the turn");
+            assert_eq!(
+                codex_hooks["hooks"][event][0]["hooks"][0]["async"],
+                Value::Null,
+                "{event} must complete before Codex leaves the turn"
+            );
         }
         std::fs::write(home.join(".codex/hooks.json"), "malformed").unwrap();
         assert_eq!(get(&restarted)["sources"][0]["status"], "error");

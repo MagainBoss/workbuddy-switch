@@ -59,42 +59,14 @@ const AI_WINDOWS_APP_IMAGES: [&str; 1] = ["WorkBuddyAI-app"];
 const CN_WINDOWS_INSTALL_DIRS: [&str; 1] = ["WorkBuddy"];
 const AI_WINDOWS_INSTALL_DIRS: [&str; 1] = ["WorkBuddyAI"];
 
-const CN_MACOS_APPS: [&str; 1] = ["WorkBuddy.app"];
-const AI_MACOS_APPS: [&str; 1] = ["WorkBuddy AI.app"];
-const CN_MACOS_BUNDLE_ID: &str = "com.tencent.workbuddy.mac";
-const AI_MACOS_BUNDLE_ID: &str = "com.workbuddy.workbuddy-ai";
-
-const CN_LINUX_APP: &str = "/usr/bin/workbuddy";
-const AI_LINUX_APP: &str = "/usr/bin/workbuddy-ai";
-
-/// 目标平台。登录态文件目录按平台分支；显式取值便于单测覆盖三平台。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // 非当前平台的变体只在本模块单测中构造
-pub(crate) enum HostOs {
-    Macos,
-    Windows,
-    Linux,
-}
-
-impl HostOs {
-    fn current() -> Self {
-        #[cfg(target_os = "macos")]
-        return Self::Macos;
-        #[cfg(target_os = "windows")]
-        return Self::Windows;
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        return Self::Linux;
-    }
-}
-
-/// 注入 CodeBuddy 系目标（VS Code 扩展 / CN IDE / 国际版 IDE）前的产品域规范化。
+/// 注入 WorkBuddy Code（VS Code 扩展）前的产品域规范化。
 ///
-/// WorkBuddy 客户端首次登录写下的 `www.workbuddy.{cn,ai}` 不在 CodeBuddy 客户端
-/// `product.json` 的 internalDomain / externalDomain 列表里，扩展会把它归类为
-/// `selfhosted`——该分支会读取「企业版端点」设置（`enterpriseEndpoint`），用户一旦配置
-/// 就会把请求打到那个端点。这里只映射两个已知产品域；其它域（企业自建 / iOA /
-/// cloudHosted / 已是 codebuddy 域）原样透传；空域按档位补产品默认域（避免国际版账号
-/// 空域回落到国内默认端点）。WorkBuddy 桌面目标不经过这里，保持原域。
+/// WorkBuddy 客户端首次登录写下的 `www.workbuddy.{cn,ai}` 不在扩展 `product.json`
+/// 的 internalDomain / externalDomain 列表里，扩展会把它归类为 `selfhosted`——
+/// 该分支会读取「企业版端点」设置（`enterpriseEndpoint`），用户一旦配置就会把请求
+/// 打到那个端点。这里只映射两个已知产品域；其它域（企业自建 / iOA / cloudHosted /
+/// 已是 codebuddy 域）原样透传；空域按档位补产品默认域（避免国际版账号空域回落到
+/// 国内默认端点）。WorkBuddy 桌面目标不经过这里，保持原域。
 pub fn codebuddy_domain_for(domain: &str, variant: WbVariant) -> String {
     let trimmed = domain.trim();
     if trimmed.is_empty() {
@@ -245,15 +217,9 @@ impl WbVariant {
     ///
     /// 5.12.0 起桌面端用 Electron 自身的 UA 发两个签到请求；Chromium 的 OS 文本只区分
     /// macOS 与其它平台（后者按 Windows 文本，与插件 `process.platform === "darwin"` 一致）。
+    /// 本工具只支持 Windows，固定使用 Windows 文本。
     pub fn checkin_user_agent(self) -> String {
-        self.checkin_user_agent_at(HostOs::current())
-    }
-
-    fn checkin_user_agent_at(self, os: HostOs) -> String {
-        let os_text = match os {
-            HostOs::Macos => "Macintosh; Intel Mac OS X 10_15_7",
-            _ => "Windows NT 10.0; Win64; x64",
-        };
+        let os_text = "Windows NT 10.0; Win64; x64";
         let app = self.client_app_version();
         let electron_name = match self {
             Self::Cn => CN_ELECTRON_NAME,
@@ -331,15 +297,11 @@ impl WbVariant {
 
     /// 5.12 及更早的旧位置：`.../CodeBuddyExtension/Data/Public/auth/<文件名>`。
     pub fn auth_file_path_legacy(self) -> PathBuf {
-        self.legacy_auth_file_path_at(&home_dir(), HostOs::current())
+        self.legacy_auth_file_path_at(&home_dir())
     }
 
-    fn legacy_auth_file_path_at(self, home: &Path, os: HostOs) -> PathBuf {
-        let dir = match os {
-            HostOs::Macos => "Library/Application Support/CodeBuddyExtension/Data/Public/auth",
-            HostOs::Windows => "AppData/Local/CodeBuddyExtension/Data/Public/auth",
-            HostOs::Linux => ".local/share/CodeBuddyExtension/Data/Public/auth",
-        };
+    fn legacy_auth_file_path_at(self, home: &Path) -> PathBuf {
+        let dir = "AppData/Local/CodeBuddyExtension/Data/Public/auth";
         home.join(dir).join(self.auth_file_name())
     }
 
@@ -425,43 +387,6 @@ impl WbVariant {
     /// Windows 根启动器文件名（如 `WorkBuddy.exe`）：启动与默认回落路径用它。
     pub fn windows_launcher_exe_name(self) -> String {
         format!("{}.exe", self.windows_image_names()[0])
-    }
-
-    /// macOS app 名（候选目录与进程模式的主名）。
-    pub fn macos_app_names(self) -> &'static [&'static str] {
-        match self {
-            Self::Cn => &CN_MACOS_APPS,
-            Self::Ai => &AI_MACOS_APPS,
-        }
-    }
-
-    /// macOS 优雅退出用的 bundle id。
-    pub fn macos_bundle_id(self) -> &'static str {
-        match self {
-            Self::Cn => CN_MACOS_BUNDLE_ID,
-            Self::Ai => AI_MACOS_BUNDLE_ID,
-        }
-    }
-
-    /// macOS app 路径探测全失败时的回落路径。
-    pub fn macos_default_app_path(self) -> PathBuf {
-        Path::new("/Applications").join(self.macos_app_names()[0])
-    }
-
-    /// Linux 默认可执行文件路径。
-    pub fn linux_app_path(self) -> PathBuf {
-        PathBuf::from(match self {
-            Self::Cn => CN_LINUX_APP,
-            Self::Ai => AI_LINUX_APP,
-        })
-    }
-
-    /// Linux 进程查询模式。
-    pub fn linux_process_pattern(self) -> &'static str {
-        match self {
-            Self::Cn => "workbuddy",
-            Self::Ai => "workbuddy-ai",
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -638,55 +563,34 @@ mod tests {
     }
 
     #[test]
-    fn auth_file_path_covers_three_platforms() {
-        let home = Path::new("/home/tester");
+    fn auth_file_path_covers_windows() {
+        let home = Path::new("C:\\Users\\tester");
         // 比较 Path 而非 to_string_lossy：Windows 的 Path::join 产出 `\` 分隔符，
         // 写死正斜杠的字符串断言会在 Windows 上失败——分隔符不是被测行为的一部分。
-        let cn = WbVariant::Cn.legacy_auth_file_path_at(home, HostOs::Macos);
-        assert_eq!(
-            cn,
-            home.join("Library/Application Support/CodeBuddyExtension/Data/Public/auth")
-                .join("workbuddy-desktop.info")
-        );
-        let cn_win = WbVariant::Cn.legacy_auth_file_path_at(home, HostOs::Windows);
+        let cn_win = WbVariant::Cn.legacy_auth_file_path_at(home);
         assert_eq!(
             cn_win,
             home.join("AppData/Local/CodeBuddyExtension/Data/Public/auth")
                 .join("workbuddy-desktop.info")
         );
-        let cn_linux = WbVariant::Cn.legacy_auth_file_path_at(home, HostOs::Linux);
-        assert_eq!(
-            cn_linux,
-            home.join(".local/share/CodeBuddyExtension/Data/Public/auth")
-                .join("workbuddy-desktop.info")
-        );
 
-        for os in [HostOs::Macos, HostOs::Windows, HostOs::Linux] {
-            let ai = WbVariant::Ai.legacy_auth_file_path_at(home, os);
-            assert!(
-                ai.to_string_lossy().ends_with("workbuddy-desktop-ai.info"),
-                "国际版文件名: {ai:?}"
-            );
-            assert_eq!(
-                ai.parent(),
-                WbVariant::Cn.legacy_auth_file_path_at(home, os).parent(),
-                "两档位旧位置同目录不同文件"
-            );
-        }
+        let ai = WbVariant::Ai.legacy_auth_file_path_at(home);
+        assert!(
+            ai.to_string_lossy().ends_with("workbuddy-desktop-ai.info"),
+            "国际版文件名: {ai:?}"
+        );
+        assert_eq!(
+            ai.parent(),
+            WbVariant::Cn.legacy_auth_file_path_at(home).parent(),
+            "两档位旧位置同目录不同文件"
+        );
     }
 
     /// 旧位置保持改造前逐字一致；5.13 新位置是 `<数据根>/auth/<文件名>`，两档位互不串档。
     #[test]
     fn current_platform_auth_paths_keep_cn_default_and_modern_layout() {
-        #[cfg(target_os = "macos")]
-        let legacy = home_dir()
-            .join("Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
-        #[cfg(target_os = "windows")]
         let legacy = home_dir()
             .join("AppData/Local/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let legacy = home_dir()
-            .join(".local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
 
         assert_eq!(WbVariant::Cn.auth_file_path_legacy(), legacy);
         assert_ne!(
@@ -928,26 +832,6 @@ mod tests {
         );
         assert_eq!(WbVariant::Cn.windows_launcher_exe_name(), "WorkBuddy.exe");
         assert_eq!(WbVariant::Ai.windows_launcher_exe_name(), "WorkBuddyAI.exe");
-        assert_eq!(
-            WbVariant::Cn.macos_app_names(),
-            ["WorkBuddy.app"].as_slice()
-        );
-        assert_eq!(
-            WbVariant::Ai.macos_app_names(),
-            ["WorkBuddy AI.app"].as_slice()
-        );
-        assert_eq!(WbVariant::Cn.macos_bundle_id(), "com.tencent.workbuddy.mac");
-        assert_eq!(
-            WbVariant::Ai.macos_bundle_id(),
-            "com.workbuddy.workbuddy-ai"
-        );
-        // 断言父目录与文件名，而不是整串字符串：Windows 上 join 产出 `\`。
-        let cn_app = WbVariant::Cn.macos_default_app_path();
-        assert_eq!(cn_app.parent(), Some(Path::new("/Applications")));
-        assert_eq!(cn_app.file_name().unwrap(), "WorkBuddy.app");
-        let ai_app = WbVariant::Ai.macos_default_app_path();
-        assert_eq!(ai_app.parent(), Some(Path::new("/Applications")));
-        assert_eq!(ai_app.file_name().unwrap(), "WorkBuddy AI.app");
     }
 
     #[test]
@@ -964,21 +848,16 @@ mod tests {
         // 插件 checkinAgent()：5.12.0 起签到请求带 Electron UA；国内版 applicationName 与
         // Electron 名同为 WorkBuddy（只出现一次），国际版两个名字都出现。
         assert_eq!(
-            WbVariant::Cn.checkin_user_agent_at(HostOs::Macos),
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+            WbVariant::Cn.checkin_user_agent(),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
              (KHTML, like Gecko) WorkBuddy/5.13.2 Chrome/138.0.7204.251 Electron/37.10.3 \
              Safari/537.36"
         );
         assert_eq!(
-            WbVariant::Ai.checkin_user_agent_at(HostOs::Windows),
+            WbVariant::Ai.checkin_user_agent(),
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
              (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 \
              Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
-        );
-        // 插件里只有 darwin 用 Mac 文本，其余平台（含 Linux）都用 Windows 文本。
-        assert_eq!(
-            WbVariant::Cn.checkin_user_agent_at(HostOs::Linux),
-            WbVariant::Cn.checkin_user_agent_at(HostOs::Windows)
         );
         assert!(WbVariant::Cn
             .checkin_user_agent()

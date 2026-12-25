@@ -39,8 +39,6 @@ pub fn with_travel_cache_lock<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-pub const ROTATE_LOG_MAX_RECORDS: usize = 200;
-
 /// 官网套餐页桌面 Chrome UA（plans-usage 捕获）。
 pub const DEFAULT_HTTP_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
 
@@ -50,9 +48,8 @@ pub const DEFAULT_HTTP_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS 
 
 /// 覆盖家目录的环境变量名。
 ///
-/// 设置后 `home_dir()` 返回它的值，于是 `~/.wb-switch`、`~/.codebuddy`、
-/// `~/.codebuddy-rotate` 全部落在指定目录下。用途：
-/// - 集成测试把家目录沙箱化，避免读写真实账号与 CLI 配置；
+/// 设置后 `home_dir()` 返回它的值，于是 `~/.wb-switch` 全部落在指定目录下。用途：
+/// - 集成测试把家目录沙箱化，避免读写真实账号与配置；
 /// - 自定义部署位置。
 ///
 /// 未设置时行为与之前完全一致（`dirs::home_dir()`）。
@@ -71,7 +68,6 @@ pub fn home_dir() -> PathBuf {
 pub const WORKBUDDY_CONFIG_DIR_ENV: &str = "WORKBUDDY_CONFIG_DIR";
 /// 国际版客户端的配置目录环境变量：两档位互不读对方的变量，避免写进另一档位的数据目录。
 pub const WORKBUDDY_AI_CONFIG_DIR_ENV: &str = "WORKBUDDY_AI_CONFIG_DIR";
-pub const CODEBUDDY_CONFIG_DIR_ENV: &str = "CODEBUDDY_CONFIG_DIR";
 
 /// 把配置目录环境变量的取值规范化为绝对路径：去首尾空白、展开 `~`，空值 / 相对路径
 /// 一律视为未设置（对齐 Magpie `appdir` 对路径变量的校验，避免相对目录随 cwd 漂移）。
@@ -93,12 +89,6 @@ pub fn env_config_dir_from(value: Option<std::ffi::OsString>, home: &Path) -> Op
 /// 读环境变量并解析为配置目录；未设置 / 非法返回 None。
 pub fn env_config_dir(var_name: &str) -> Option<PathBuf> {
     env_config_dir_from(std::env::var_os(var_name), &home_dir())
-}
-
-/// CodeBuddy 配置目录：`$CODEBUDDY_CONFIG_DIR`（仅 `settings.json` / `sessions` / `logs`
-/// 这类 CLI 配置）→ 否则 `~/.codebuddy`。
-pub fn codebuddy_config_dir() -> PathBuf {
-    env_config_dir(CODEBUDDY_CONFIG_DIR_ENV).unwrap_or_else(|| home_dir().join(".codebuddy"))
 }
 
 pub fn store_dir() -> PathBuf {
@@ -141,27 +131,8 @@ pub fn official_usage_cache_file() -> PathBuf {
     store_dir().join("official_usage_cache.json")
 }
 
-pub fn auto_rotate_config_file() -> PathBuf {
-    store_dir().join("auto_rotate_config.json")
-}
-
-pub fn auto_rotate_logs_file() -> PathBuf {
-    store_dir().join("auto_rotate_logs.json")
-}
-
 pub fn workbuddy_exe_cache_file() -> PathBuf {
     store_dir().join("workbuddy_exe.json")
-}
-
-/// 旧格式（单 `exe` 字段）解析，CodeBuddy CN 应用缓存沿用该格式。
-fn parse_workbuddy_exe_cache_json(text: &str) -> Option<PathBuf> {
-    let v: Value = serde_json::from_str(text).ok()?;
-    let exe = v.get("exe")?.as_str()?.trim();
-    if exe.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(exe))
-    }
 }
 
 /// 按档位读缓存：新格式按档位分键，旧格式单键仅国内版认。
@@ -244,63 +215,6 @@ pub fn clear_workbuddy_exe_cache(variant: WbVariant) {
     }
     let content = serde_json::to_string_pretty(&root).unwrap_or_default();
     let _ = atomic_write(&file, &content);
-}
-
-pub fn codebuddy_cn_app_cache_file() -> PathBuf {
-    store_dir().join("codebuddy_cn_app.json")
-}
-
-fn parse_codebuddy_cn_app_cache_json(text: &str) -> Option<PathBuf> {
-    parse_workbuddy_exe_cache_json(text)
-}
-
-/// 读取上次成功解析到的 CodeBuddy CN 应用路径；损坏或空文件视为无缓存。
-pub fn load_codebuddy_cn_app_cache() -> Option<PathBuf> {
-    let f = codebuddy_cn_app_cache_file();
-    if !f.exists() {
-        return None;
-    }
-    let text = std::fs::read_to_string(&f).ok()?;
-    parse_codebuddy_cn_app_cache_json(&text)
-}
-
-pub fn save_codebuddy_cn_app_cache(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(store_dir())?;
-    let content =
-        serde_json::to_string_pretty(&json!({ "exe": path.to_string_lossy() })).unwrap_or_default();
-    atomic_write(&codebuddy_cn_app_cache_file(), &content)
-}
-
-pub fn clear_codebuddy_cn_app_cache() {
-    let _ = std::fs::remove_file(codebuddy_cn_app_cache_file());
-}
-
-pub fn codebuddy_ide_app_cache_file() -> PathBuf {
-    store_dir().join("codebuddy_ide_app.json")
-}
-
-fn parse_codebuddy_ide_app_cache_json(text: &str) -> Option<PathBuf> {
-    parse_workbuddy_exe_cache_json(text)
-}
-
-pub fn load_codebuddy_ide_app_cache() -> Option<PathBuf> {
-    let f = codebuddy_ide_app_cache_file();
-    if !f.exists() {
-        return None;
-    }
-    let text = std::fs::read_to_string(&f).ok()?;
-    parse_codebuddy_ide_app_cache_json(&text)
-}
-
-pub fn save_codebuddy_ide_app_cache(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(store_dir())?;
-    let content =
-        serde_json::to_string_pretty(&json!({ "exe": path.to_string_lossy() })).unwrap_or_default();
-    atomic_write(&codebuddy_ide_app_cache_file(), &content)
-}
-
-pub fn clear_codebuddy_ide_app_cache() {
-    let _ = std::fs::remove_file(codebuddy_ide_app_cache_file());
 }
 
 // ---------------------------------------------------------------------------
@@ -726,166 +640,6 @@ pub fn set_rate_limit_hook_opt_out_at(path: &Path, opt_out: bool) -> std::io::Re
     cfg["hookOptOut"] = json!(opt_out);
     save_rate_limit_config_at(path, &cfg)?;
     Ok(load_rate_limit_config_at(path))
-}
-
-// ---------------------------------------------------------------------------
-// 自动轮换配置 / 日志（CodeBuddy CLI 账号轮换）
-// ---------------------------------------------------------------------------
-
-/// 默认自动轮换配置。
-pub fn default_auto_rotate_config() -> Value {
-    json!({
-        "enabled": false,
-        "check_interval_minutes": 5,
-        "cooldown_minutes": 120,
-        "min_gap_hours": 24,
-        "min_urgency_hours": 72,
-        "active_guard_minutes": 30,
-        "min_remaining_credits": 0,
-    })
-}
-
-/// 读取自动轮换配置（缺失/损坏时合并默认值）。
-pub fn load_auto_rotate_config() -> Value {
-    let mut cfg = default_auto_rotate_config();
-    let f = auto_rotate_config_file();
-    if f.exists() {
-        if let Ok(text) = std::fs::read_to_string(&f) {
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
-                for (k, v) in map {
-                    cfg[k] = v;
-                }
-            }
-        }
-    }
-    cfg
-}
-
-/// 保存自动轮换配置（只保留已知字段）。
-pub fn save_auto_rotate_config(cfg: &Value) -> std::io::Result<()> {
-    let mut merged = default_auto_rotate_config();
-    let allowed: Vec<&str> = vec![
-        "enabled",
-        "check_interval_minutes",
-        "cooldown_minutes",
-        "min_gap_hours",
-        "min_urgency_hours",
-        "active_guard_minutes",
-        "min_remaining_credits",
-    ];
-    for k in allowed {
-        if let Some(v) = cfg.get(k) {
-            merged[k] = v.clone();
-        }
-    }
-    std::fs::create_dir_all(store_dir())?;
-    let content = serde_json::to_string_pretty(&merged).unwrap_or_default();
-    atomic_write(&auto_rotate_config_file(), &content)
-}
-
-/// 读取自动轮换日志。
-pub fn load_rotate_logs() -> Vec<Value> {
-    let f = auto_rotate_logs_file();
-    if f.exists() {
-        if let Ok(text) = std::fs::read_to_string(&f) {
-            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) {
-                return arr;
-            }
-        }
-    }
-    vec![]
-}
-
-/// 保存自动轮换日志（保留最近 N 条，保持插入顺序）。
-pub fn save_rotate_logs(logs: &[Value]) -> std::io::Result<()> {
-    let mut kept: Vec<Value> = logs.to_vec();
-    if kept.len() > ROTATE_LOG_MAX_RECORDS {
-        kept.drain(..kept.len() - ROTATE_LOG_MAX_RECORDS);
-    }
-    std::fs::create_dir_all(store_dir())?;
-    let content = serde_json::to_string_pretty(&kept).unwrap_or_default();
-    atomic_write(&auto_rotate_logs_file(), &content)
-}
-
-/// 追加一条自动轮换日志。
-pub fn add_rotate_log(entry: &Value) {
-    let mut logs = load_rotate_logs();
-    logs.push(entry.clone());
-    let _ = save_rotate_logs(&logs);
-}
-
-// ---------------------------------------------------------------------------
-// 轮换推迟提示预算（`~/.wb-switch/auto_rotate_notify.json`）
-// ---------------------------------------------------------------------------
-
-/// 提示预算文件名（`store_dir()/auto_rotate_notify.json`）。
-const ROTATE_NOTIFY_FILE_NAME: &str = "auto_rotate_notify.json";
-
-/// 同一自然日内最多提示几次；超出只写轮换日志，不再打扰用户。
-pub const ROTATE_NOTIFY_DAILY_LIMIT: u32 = 5;
-
-static ROTATE_NOTIFY_LOCK: Mutex<()> = Mutex::new(());
-
-pub fn auto_rotate_notify_file() -> PathBuf {
-    store_dir().join(ROTATE_NOTIFY_FILE_NAME)
-}
-
-/// 本地日期（`YYYY-MM-DD`）：提示预算的跨日重置口径（与签到日志同一套本地时间）。
-fn local_date(at_ms: i64) -> String {
-    Local
-        .timestamp_millis_opt(at_ms)
-        .single()
-        .map(|date| date.format("%Y-%m-%d").to_string())
-        .unwrap_or_default()
-}
-
-/// 读当日已用次数：文件缺失 / 损坏 / 日期不是今天（跨日）一律按 0 计。
-fn rotate_notify_count_at(path: &Path, today: &str) -> u32 {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return 0;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return 0;
-    };
-    if value.get("date").and_then(Value::as_str) != Some(today) {
-        return 0;
-    }
-    value
-        .get("count")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .min(u32::MAX as u64) as u32
-}
-
-/// 领取一次「轮换推迟提示」配额：`true` = 可以投递（并且已经计数）。
-///
-/// 同自然日上限 [`ROTATE_NOTIFY_DAILY_LIMIT`]，跨日按本地日期清零；读取失败/损坏视为 0，
-/// 不阻塞轮换。预算文件写不进去时不投递——宁可少一条通知，也不要每轮都弹。
-pub fn try_consume_rotate_notify(at_ms: i64) -> bool {
-    let _guard = ROTATE_NOTIFY_LOCK.lock().unwrap();
-    let path = auto_rotate_notify_file();
-    try_consume_rotate_notify_at(&path, &local_date(at_ms))
-}
-
-fn try_consume_rotate_notify_at(path: &Path, today: &str) -> bool {
-    if today.is_empty() {
-        return false;
-    }
-    let used = rotate_notify_count_at(path, today);
-    if used >= ROTATE_NOTIFY_DAILY_LIMIT {
-        return false;
-    }
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return false;
-        }
-    }
-    let content = serde_json::to_string_pretty(&json!({
-        "date": today,
-        "count": used + 1,
-    }))
-    .unwrap_or_default();
-    atomic_write(path, &content).is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -1817,25 +1571,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_workbuddy_exe_cache_json_reads_exe() {
-        let path = parse_workbuddy_exe_cache_json(
-            r#"{ "exe": "D:\\Users\\Zhou\\AppData\\Local\\Programs\\WorkBuddy\\WorkBuddy.exe" }"#,
-        )
-        .expect("valid cache");
-        assert_eq!(
-            path.to_string_lossy(),
-            r"D:\Users\Zhou\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe"
-        );
-    }
-
-    #[test]
-    fn parse_workbuddy_exe_cache_json_ignores_corrupt_and_empty() {
-        assert!(parse_workbuddy_exe_cache_json("not-json").is_none());
-        assert!(parse_workbuddy_exe_cache_json(r#"{ "exe": "  " }"#).is_none());
-        assert!(parse_workbuddy_exe_cache_json("{}").is_none());
-    }
-
-    #[test]
     fn workbuddy_exe_cache_reads_new_format_per_variant() {
         let text = r#"{
   "cn": "C:\\Programs\\WorkBuddy\\WorkBuddy.exe",
@@ -1914,36 +1649,6 @@ mod tests {
                 .to_string_lossy(),
             "/x/a"
         );
-    }
-
-    #[test]
-    fn parse_codebuddy_cn_app_cache_json_reads_exe() {
-        let path =
-            parse_codebuddy_cn_app_cache_json(r#"{ "exe": "/Applications/CodeBuddy CN.app" }"#)
-                .expect("valid cache");
-        assert_eq!(path.to_string_lossy(), "/Applications/CodeBuddy CN.app");
-    }
-
-    #[test]
-    fn parse_codebuddy_cn_app_cache_json_ignores_corrupt_and_empty() {
-        assert!(parse_codebuddy_cn_app_cache_json("not-json").is_none());
-        assert!(parse_codebuddy_cn_app_cache_json(r#"{ "exe": "  " }"#).is_none());
-        assert!(parse_codebuddy_cn_app_cache_json("{}").is_none());
-    }
-
-    #[test]
-    fn codebuddy_cn_app_cache_file_is_not_workbuddy_exe_cache() {
-        assert_ne!(codebuddy_cn_app_cache_file(), workbuddy_exe_cache_file());
-        assert!(codebuddy_cn_app_cache_file()
-            .file_name()
-            .is_some_and(|n| n == "codebuddy_cn_app.json"));
-        assert_ne!(
-            codebuddy_ide_app_cache_file(),
-            codebuddy_cn_app_cache_file()
-        );
-        assert!(codebuddy_ide_app_cache_file()
-            .file_name()
-            .is_some_and(|n| n == "codebuddy_ide_app.json"));
     }
 
     #[test]
@@ -2122,63 +1827,6 @@ mod tests {
             Some(true)
         );
 
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// 轮换推迟提示预算：同日第 1..5 次放行、第 6 次拒绝；跨日重置；损坏回退 0。
-    #[test]
-    fn rotate_notify_budget_caps_per_local_day_and_resets_on_a_new_day() {
-        let dir =
-            std::env::temp_dir().join(format!("wb-switch-rotate-notify-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(ROTATE_NOTIFY_FILE_NAME);
-        let today = "2026-09-18";
-
-        // 文件不存在 → 从 0 开始，前 5 次都放行。
-        for expected_count in 1..=ROTATE_NOTIFY_DAILY_LIMIT {
-            assert!(
-                try_consume_rotate_notify_at(&path, today),
-                "第 {expected_count} 次应放行"
-            );
-            let saved: Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            assert_eq!(saved["count"], json!(expected_count));
-            assert_eq!(saved["date"], json!(today));
-        }
-        // 第 6 次：拒绝，且预算文件不再被改写（仍停在 5）。
-        assert!(!try_consume_rotate_notify_at(&path, today));
-        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["count"], json!(ROTATE_NOTIFY_DAILY_LIMIT));
-
-        // 跨日：日期变化即清零，重新放行。
-        assert!(try_consume_rotate_notify_at(&path, "2026-09-19"));
-        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["date"], json!("2026-09-19"));
-        assert_eq!(saved["count"], json!(1));
-
-        // 损坏 / 字段缺失 / 类型不符 → 按 0 计（不阻塞轮换）。
-        for broken in [
-            "not-json",
-            "{}",
-            r#"{"date":"2026-09-20","count":"many"}"#,
-            "[]",
-        ] {
-            std::fs::write(&path, broken).unwrap();
-            assert!(
-                try_consume_rotate_notify_at(&path, today),
-                "损坏内容应按 0 计: {broken}"
-            );
-            let saved: Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            assert_eq!(saved["count"], json!(1), "损坏后从 1 重新起算: {broken}");
-            assert_eq!(saved["date"], json!(today));
-        }
-
-        // 空日期视为不可用（不写坏文件）。
-        std::fs::remove_file(&path).unwrap();
-        assert!(!try_consume_rotate_notify_at(&path, ""));
-        assert!(!path.exists());
-        assert!(auto_rotate_notify_file().ends_with(ROTATE_NOTIFY_FILE_NAME));
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -233,7 +233,10 @@ impl HookLayout {
     fn default_layout() -> Self {
         let store = config::store_dir();
         let roots = [
-            ("codebuddy", config::codebuddy_config_dir()),
+            (
+                "codebuddy",
+                crate::modules::config::home_dir().join(".codebuddy"),
+            ),
             (
                 "workbuddy",
                 crate::modules::variant::WbVariant::Cn.data_root(),

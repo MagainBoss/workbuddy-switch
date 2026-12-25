@@ -172,7 +172,8 @@ fn pointer_field(value: &Value, path: &str) -> Result<String, TemplateError> {
 
 impl Template {
     pub fn parse(value: &Value) -> Result<Self, TemplateError> {
-        let serialized = serde_json::to_vec(value).map_err(|_| TemplateError::new("", "模板无法序列化"))?;
+        let serialized =
+            serde_json::to_vec(value).map_err(|_| TemplateError::new("", "模板无法序列化"))?;
         if serialized.len() as u64 > TEMPLATE_BYTES {
             return Err(TemplateError::new("", "模板超过 1 MiB 上限"));
         }
@@ -181,13 +182,19 @@ impl Template {
             .ok_or_else(|| TemplateError::new("", "模板必须是 JSON 对象"))?;
         for key in object.keys() {
             if !TOP_KEYS.contains(&key.as_str()) {
-                return Err(TemplateError::new(format!("/{key}"), "未知字段，请检查拼写"));
+                return Err(TemplateError::new(
+                    format!("/{key}"),
+                    "未知字段，请检查拼写",
+                ));
             }
         }
         let version = object.get("schemaVersion").cloned().unwrap_or(Value::Null);
         require(&version, "/schemaVersion")?;
         if version.as_i64() != Some(1) {
-            return Err(TemplateError::new("/schemaVersion", "schemaVersion 仅支持 1"));
+            return Err(TemplateError::new(
+                "/schemaVersion",
+                "schemaVersion 仅支持 1",
+            ));
         }
         let id = object.get("id").cloned().unwrap_or(Value::Null);
         require(&id, "/id")?;
@@ -303,12 +310,12 @@ impl Template {
                     }
                     let reason = definition.get("reason").cloned().unwrap_or(Value::Null);
                     require(&reason, &format!("{base}/reason"))?;
-                    let reason = reason
-                        .as_str()
-                        .and_then(WaitReason::parse)
-                        .ok_or_else(|| {
-                            TemplateError::new(format!("{base}/reason"), "reason 仅支持 permission 或 input")
-                        })?;
+                    let reason = reason.as_str().and_then(WaitReason::parse).ok_or_else(|| {
+                        TemplateError::new(
+                            format!("{base}/reason"),
+                            "reason 仅支持 permission 或 input",
+                        )
+                    })?;
                     Action::Wait(reason)
                 }
                 "finish" => {
@@ -320,12 +327,16 @@ impl Template {
                     }
                     let status = definition.get("status").cloned().unwrap_or(Value::Null);
                     require(&status, &format!("{base}/status"))?;
-                    let status = status
-                        .as_str()
-                        .and_then(FinishStatus::parse)
-                        .ok_or_else(|| {
-                            TemplateError::new(format!("{base}/status"), "status 仅支持 done 或 error")
-                        })?;
+                    let status =
+                        status
+                            .as_str()
+                            .and_then(FinishStatus::parse)
+                            .ok_or_else(|| {
+                                TemplateError::new(
+                                    format!("{base}/status"),
+                                    "status 仅支持 done 或 error",
+                                )
+                            })?;
                     Action::Finish(status)
                 }
                 _ => {
@@ -349,14 +360,15 @@ impl Template {
         }
         let mut ignore_if_present = Vec::new();
         if let Some(value) = object.get("ignoreIfPresent") {
-            let items = value.as_array().filter(|items| items.len() <= IGNORE_MAX).ok_or_else(
-                || {
+            let items = value
+                .as_array()
+                .filter(|items| items.len() <= IGNORE_MAX)
+                .ok_or_else(|| {
                     TemplateError::new(
                         "/ignoreIfPresent",
                         "ignoreIfPresent 必须为最多 16 项的 JSON Pointer 数组",
                     )
-                },
-            )?;
+                })?;
             for (index, item) in items.iter().enumerate() {
                 ignore_if_present.push(pointer_field(item, &format!("/ignoreIfPresent/{index}"))?);
             }
@@ -406,7 +418,11 @@ impl Template {
     }
 
     pub fn capabilities(&self) -> Vec<String> {
-        let mut list: Vec<String> = self.events.values().map(|action| action.capability()).collect();
+        let mut list: Vec<String> = self
+            .events
+            .values()
+            .map(|action| action.capability())
+            .collect();
         list.sort();
         list.dedup();
         list
@@ -470,6 +486,9 @@ mod tests {
         let template = Template::parse(&value).unwrap();
         assert_eq!(template.mapping.round_id.as_deref(), Some("/round_id"));
         assert_eq!(template.ignore_if_present, vec!["/parent_session_id"]);
-        assert_eq!(template.to_value()["ignoreIfPresent"], json!(["/parent_session_id"]));
+        assert_eq!(
+            template.to_value()["ignoreIfPresent"],
+            json!(["/parent_session_id"])
+        );
     }
 }

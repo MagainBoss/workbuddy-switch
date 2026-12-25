@@ -37,7 +37,7 @@ interface Props {
   /** 预览状态上报：父组件用于 tab 徽标 */
   onMetaChange?: (meta: SessionLinksMeta) => void;
   /**
-   * 预览数据源：默认走 VS Code 插件通道；CodeBuddy IDE 弹窗传入 IDE 通道。
+   * 预览数据源：默认走 VS Code 插件通道；
    * 必须传稳定引用（模块级函数），否则会随重渲染反复拉取预览。
    */
   fetchPreview?: (targetAccountId: string) => Promise<SessionLinksPreview>;
@@ -46,10 +46,10 @@ interface Props {
 }
 
 /**
- * 切号弹窗「关联会话」tab 的内容（VS Code 插件；CodeBuddy IDE 通过 `fetchPreview` 复用同一展示件）。
+ * 切号弹窗「关联会话」tab 的内容（WorkBuddy Code 插件）。
  *
  * 展示件与勾选逻辑与 WorkBuddy 侧共用（`session-link-shared.tsx`），差异只在数据源：
- * 这里读目标侧的关联表（`vscode_session_links.json` / `codebuddy_ide_session_links.json`），
+ * 这里读目标侧的关联表（`vscode_session_links.json`），
  * 且没有档位与「自动同步」开关（D5：同步跟随「确认切换」）。
  */
 export function VscodeSessionSyncSection({
@@ -60,7 +60,7 @@ export function VscodeSessionSyncSection({
   onChange,
   onMetaChange,
   fetchPreview = api.vscodeSessionLinksPreview,
-  loggedOutHint = "未检测到 VS Code CodeBuddy 插件当前登录账号，请先在 VS Code 中登录该插件后再切换。",
+  loggedOutHint = "未检测到 VS Code WorkBuddy Code 插件当前登录账号，请先在 VS Code 中登录该插件后再切换。",
 }: Props) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");

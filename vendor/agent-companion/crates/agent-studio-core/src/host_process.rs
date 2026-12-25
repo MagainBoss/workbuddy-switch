@@ -40,17 +40,16 @@ pub fn match_host(stdout: &str, bundles: &[&str]) -> bool {
 pub fn host_images(kind: &str) -> &'static [&'static str] {
     match kind {
         // 5.12.3+ 版本化布局下常驻的是 versions/<版本>/<name>-app.exe。
-        "workbuddy" => &["WorkBuddy", "WorkBuddyAI", "WorkBuddy-app", "WorkBuddyAI-app"],
+        "workbuddy" => &[
+            "WorkBuddy",
+            "WorkBuddyAI",
+            "WorkBuddy-app",
+            "WorkBuddyAI-app",
+        ],
         "codebuddy-ide" => &["CodeBuddy", "CodeBuddy CN"],
         // The VS Code family shares the plugin hook payload client=vscode; any
         // one live member keeps that host kind alive.
-        "vscode" => &[
-            "Code",
-            "Code - Insiders",
-            "VSCodium",
-            "Cursor",
-            "Windsurf",
-        ],
+        "vscode" => &["Code", "Code - Insiders", "VSCodium", "Cursor", "Windsurf"],
         _ => &[],
     }
 }
@@ -149,12 +148,7 @@ pub struct HostPresence {
 
 impl HostPresence {
     pub fn for_host(kind: &str) -> Self {
-        Self::with_runner(
-            kind,
-            Duration::from_secs(5),
-            2,
-            Box::new(default_ps),
-        )
+        Self::with_runner(kind, Duration::from_secs(5), 2, Box::new(default_ps))
     }
     pub fn with_runner(
         kind: &str,
@@ -269,9 +263,9 @@ pub fn end_host_sessions(hub: &mut Hub, source: &str, host_kind: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use serde_json::json;
 
     const PS_ALIVE: &str =
         "/sbin/launchd\n/Applications/WorkBuddy.app/Contents/MacOS/Electron\n/Applications/WorkBuddy.app/Contents/Frameworks/WorkBuddy Helper.app/Contents/MacOS/WorkBuddy Helper\n";
@@ -343,7 +337,9 @@ mod tests {
             "vscode",
             Duration::ZERO,
             2,
-            Box::new(|| Ok("/Applications/Visual Studio Code.app/Contents/MacOS/Electron\n".into())),
+            Box::new(|| {
+                Ok("/Applications/Visual Studio Code.app/Contents/MacOS/Electron\n".into())
+            }),
         );
         ide.note_hook();
         vscode.note_hook();
@@ -407,11 +403,7 @@ mod tests {
     }
 
     // 不支持的平台必须返回 Unknown 而不是猜——探测不跑，也不能假装看过。
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "windows"
-    )))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     #[test]
     fn unsupported_platforms_report_unknown_and_never_run_the_probe() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -440,7 +432,9 @@ mod tests {
     fn the_windows_probe_lists_running_images() {
         let names = default_ps().unwrap();
         assert!(
-            names.lines().any(|name| name.eq_ignore_ascii_case("svchost.exe")),
+            names
+                .lines()
+                .any(|name| name.eq_ignore_ascii_case("svchost.exe")),
             "{names}"
         );
     }
@@ -453,10 +447,22 @@ mod tests {
         for kind in ["workbuddy", "codebuddy-ide", "vscode"] {
             assert!(match_windows_images(running, host_images(kind)), "{kind}");
         }
-        assert!(!match_windows_images("crashpad_handler.exe\n", host_images("vscode")));
-        assert!(!match_windows_images("CodeBuddy.exe\n", host_images("vscode")));
-        assert!(!match_windows_images("WorkBuddyAI.exe\n", host_images("codebuddy-ide")));
-        assert!(!match_windows_images("Code.exe\n", host_images("codebuddy-ide")));
+        assert!(!match_windows_images(
+            "crashpad_handler.exe\n",
+            host_images("vscode")
+        ));
+        assert!(!match_windows_images(
+            "CodeBuddy.exe\n",
+            host_images("vscode")
+        ));
+        assert!(!match_windows_images(
+            "WorkBuddyAI.exe\n",
+            host_images("codebuddy-ide")
+        ));
+        assert!(!match_windows_images(
+            "Code.exe\n",
+            host_images("codebuddy-ide")
+        ));
         // `tasklist /FO CSV` rows are accepted too, in case the probe changes.
         assert!(match_windows_images(
             "\"Code.exe\",\"1234\",\"Console\",\"1\",\"99,000 K\"\n",
@@ -468,7 +474,9 @@ mod tests {
     #[test]
     fn ends_only_unfinished_sessions_of_that_source() {
         let mut hub = Hub::new();
-        hub.ingest(json!({"source":"workbuddy","sessionId":"a","roundId":"r1","type":"start","ts":1}));
+        hub.ingest(
+            json!({"source":"workbuddy","sessionId":"a","roundId":"r1","type":"start","ts":1}),
+        );
         hub.ingest(json!({"source":"workbuddy","sessionId":"b","roundId":"r1","type":"end","status":"done","ts":2}));
         hub.ingest(json!({"source":"codex","sessionId":"c","roundId":"r1","type":"start","ts":3}));
         assert_eq!(end_host_sessions(&mut hub, "workbuddy", None), 1);
@@ -485,11 +493,26 @@ mod tests {
         hub.ingest(json!({"source":"codebuddy-ide","hostKind":"codebuddy-ide","sessionId":"ide","roundId":"r1","type":"start","ts":1}));
         hub.ingest(json!({"source":"codebuddy-ide","hostKind":"vscode","sessionId":"code","roundId":"r1","type":"start","ts":2}));
         hub.ingest(json!({"source":"codebuddy-ide","hostKind":"vscode","sessionId":"done","roundId":"r1","type":"end","status":"done","ts":3}));
-        assert_eq!(end_host_sessions(&mut hub, "codebuddy-ide", Some("vscode")), 1);
-        assert_eq!(text(&hub.sessions["codebuddy-ide:code"]["status"]), "aborted");
-        assert_eq!(text(&hub.sessions["codebuddy-ide:ide"]["status"]), "running");
+        assert_eq!(
+            end_host_sessions(&mut hub, "codebuddy-ide", Some("vscode")),
+            1
+        );
+        assert_eq!(
+            text(&hub.sessions["codebuddy-ide:code"]["status"]),
+            "aborted"
+        );
+        assert_eq!(
+            text(&hub.sessions["codebuddy-ide:ide"]["status"]),
+            "running"
+        );
         assert_eq!(text(&hub.sessions["codebuddy-ide:done"]["status"]), "done");
-        assert_eq!(end_host_sessions(&mut hub, "codebuddy-ide", Some("codebuddy-ide")), 1);
-        assert_eq!(text(&hub.sessions["codebuddy-ide:ide"]["status"]), "aborted");
+        assert_eq!(
+            end_host_sessions(&mut hub, "codebuddy-ide", Some("codebuddy-ide")),
+            1
+        );
+        assert_eq!(
+            text(&hub.sessions["codebuddy-ide:ide"]["status"]),
+            "aborted"
+        );
     }
 }

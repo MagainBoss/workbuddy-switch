@@ -127,11 +127,9 @@ impl Collector {
             .as_i64()
             .filter(|n| *n > 0)
             .unwrap_or_else(now);
-        let mut state = self
-            .ide_live
-            .get(&sid)
-            .cloned()
-            .unwrap_or(json!({"roundId":"","cwd":"","calls":{},"seq":0,"ended":false,"ts":0,"agentType":""}));
+        let mut state = self.ide_live.get(&sid).cloned().unwrap_or(
+            json!({"roundId":"","cwd":"","calls":{},"seq":0,"ended":false,"ts":0,"agentType":""}),
+        );
         if ts < state["ts"].as_i64().unwrap_or(0) {
             return false;
         }
@@ -262,7 +260,8 @@ impl Collector {
         // A live kind, or a kind that never saw a hook (unknown), must not be
         // reported as an exit.
         if !(gone_ide || gone_vscode) || ide == Presence::Alive || vscode == Presence::Alive {
-            self.hub.health("codebuddy-ide", "ok", self.ide_health_detail());
+            self.hub
+                .health("codebuddy-ide", "ok", self.ide_health_detail());
         } else {
             self.hub.health(
                 "codebuddy-ide",

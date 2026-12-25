@@ -1,31 +1,25 @@
-//! VS Code 内 CodeBuddy 扩展（`tencent-cloud.coding-copilot`）账号切换。
+//! VS Code 内 WorkBuddy Code 扩展（`tencent-cloud.coding-copilot`）账号切换。
 //!
-//! 复用 WorkBuddy 账号库中的 CN token（www.codebuddy.cn），写入 VS Code 用户数据目录
-//! （`%APPDATA%\Code` / `~/Library/Application Support/Code` / `$XDG_CONFIG_HOME/Code`）
-//! 下 `User/globalStorage/state.vscdb` 的 Safe Storage secret：
+//! 复用 WorkBuddy 账号库中的 token（www.codebuddy.cn / www.codebuddy.ai），写入 VS Code
+//! 用户数据目录（`%APPDATA%\Code`）下 `User/globalStorage/state.vscdb` 的 Safe Storage secret：
 //! `secret://{"extensionId":"tencent-cloud.coding-copilot","key":"Tencent-Cloud.coding-copilot.new.accessToken"}`。
 //!
-//! 与 CodeBuddy CN IDE（`codebuddy_cn_ide`）共用同一套 Safe Storage 加解密流程，
-//! 仅目标描述符不同。写入前 VS Code 必须完全退出（主进程把 ItemTable 全量缓存在内存，
+//! 写入前 VS Code 必须完全退出（主进程把 ItemTable 全量缓存在内存，
 //! 运行中写入读不到也留不住）：`restart = true` 时由本模块负责
 //! 「优雅退出 → 等待进程退出 → 注入 → 重新打开」，超时只报错、**绝不强杀**。
 //! 扩展从未登录（`state.vscdb` 无会话 secret 行）时按新会话载荷写入，不再要求先登录一次。
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-#[cfg(not(target_os = "macos"))]
 use std::process::Stdio;
 use std::time::Duration;
-#[cfg(not(target_os = "windows"))]
-use std::time::Instant;
 
 use crate::modules::account::{self, get_str};
 use crate::modules::auth_file::build_account_obj;
-use crate::modules::codebuddy_cn_ide::{match_account_for_token, parse_token_from_secret};
 use crate::modules::config::{atomic_write, now_ms, store_dir};
 use crate::modules::process;
 use crate::modules::variant::codebuddy_domain_for;
-use crate::modules::vscode_cn_inject::{
+use crate::modules::vscode_secret::{
     has_secret_row_for, inject_secret_for, read_secret_for, state_db_path_for,
     VscodeSafeStorageTarget,
 };
@@ -36,7 +30,7 @@ const EXTENSION_ID: &str = "tencent-cloud.coding-copilot";
 /// 扩展写入 globalState 的 id 前缀（= 载荷顶层 `id`）。
 const PAYLOAD_ID: &str = "Tencent-Cloud.coding-copilot";
 
-/// VS Code CodeBuddy 扩展目标描述符。
+/// VS Code WorkBuddy Code 扩展目标描述符。
 ///
 /// 目录解析是**唯一扩展点**：目前仅支持官方 `Code`，暂不处理 Insiders / Cursor /
 /// 便携版 `--user-data-dir`，如需扩展只需替换 `data_dir_resolver`。
@@ -45,28 +39,11 @@ const VSCODE_TARGET: VscodeSafeStorageTarget = VscodeSafeStorageTarget {
     display_name: "VS Code",
     secret_item_prefix_extension_id: EXTENSION_ID,
     secret_key: "Tencent-Cloud.coding-copilot.new.accessToken",
-    macos_keychain_service: "Code Safe Storage",
-    linux_secret_tool_app_names: &["Code", "code"],
 };
 
-/// 解析 VS Code 官方版用户数据目录（单点，可扩展）。
-///
-/// - Windows: `%APPDATA%\Code`（`dirs::data_dir()` 即 Roaming）。
-/// - macOS: `~/Library/Application Support/Code`。
-/// - Linux: `$XDG_CONFIG_HOME/Code`（缺省 `~/.config/Code`）。
+/// 解析 VS Code 官方版用户数据目录：`%APPDATA%\Code`（`dirs::data_dir()` 即 Roaming）。
 fn vscode_data_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        Some(crate::modules::config::home_dir().join("Library/Application Support/Code"))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        dirs::data_dir().map(|d| d.join("Code"))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        dirs::config_dir().map(|d| d.join("Code"))
-    }
+    dirs::data_dir().map(|d| d.join("Code"))
 }
 
 /// VS Code state.vscdb 路径。
@@ -114,9 +91,7 @@ fn active_account_id_from_state() -> Option<String> {
 
 /// 把底层解密错误翻译成更明确的用户文案（尤其非 `v10` 前缀的场景）。
 fn describe_secret_error(err: String) -> String {
-    if err.contains("Unexpected ciphertext prefix")
-        || err.contains("Unsupported Linux ciphertext prefix")
-    {
+    if err.contains("Unexpected ciphertext prefix") {
         format!(
             "{err}\n\n检测到 VS Code 使用了当前版本不支持的 Safe Storage 加密前缀（可能是 Chromium 127+ 的 v20 app-bound 加密）。目前仅支持 v10，请反馈该问题。"
         )
@@ -289,6 +264,87 @@ pub fn build_ext_session_json(acc: &Value, existing: Option<&str>) -> String {
     Value::Object(root).to_string()
 }
 
+/// 从 secret 明文（JSON 或 `uid+token`）解析出 (uid, access_token)。
+fn parse_token_from_secret(secret: &str) -> Option<(Option<String>, String)> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        let token = value
+            .get("token")
+            .or_else(|| value.get("access_token"))
+            .or_else(|| value.get("accessToken"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                value
+                    .get("auth")
+                    .and_then(|a| a.get("accessToken").or_else(|| a.get("access_token")))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })?;
+        let uid = value
+            .get("uid")
+            .or_else(|| value.pointer("/account/uid"))
+            .or_else(|| value.pointer("/account/id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some((prefix, suffix)) = token.split_once('+') {
+            let suffix = suffix.trim();
+            if !suffix.is_empty() {
+                let uid = uid.or_else(|| {
+                    let p = prefix.trim();
+                    if p.is_empty() {
+                        None
+                    } else {
+                        Some(p.to_string())
+                    }
+                });
+                return Some((uid, suffix.to_string()));
+            }
+        }
+        return Some((uid, token));
+    }
+    if let Some((prefix, suffix)) = trimmed.split_once('+') {
+        let suffix = suffix.trim();
+        if !suffix.is_empty() {
+            let uid = {
+                let p = prefix.trim();
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p.to_string())
+                }
+            };
+            return Some((uid, suffix.to_string()));
+        }
+    }
+    Some((None, trimmed.to_string()))
+}
+
+/// 在账号库中按 uid / access_token 匹配账号。
+fn match_account_for_token(uid: Option<&str>, token: &str) -> Option<Value> {
+    let accounts = account::load_accounts();
+    if let Some(uid) = uid.filter(|s| !s.is_empty()) {
+        if let Some(acc) = accounts
+            .iter()
+            .find(|a| get_str(a, "uid").as_deref() == Some(uid))
+        {
+            return Some(acc.clone());
+        }
+    }
+    accounts
+        .into_iter()
+        .find(|a| get_str(a, "access_token").as_deref() == Some(token))
+}
+
 fn windows_image_stem(name: &str) -> &str {
     let file = name.rsplit(['\\', '/']).next().unwrap_or(name).trim();
     if file.len() >= 4 && file[file.len() - 4..].eq_ignore_ascii_case(".exe") {
@@ -301,12 +357,10 @@ fn windows_image_stem(name: &str) -> &str {
 /// 精确映像名：`Code`（忽略 .exe / 路径 / 大小写）。
 ///
 /// 严格排除 `Code - Insiders`、`CodeBuddy CN`、`CodeBuddy` 等其它变体。
-#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 fn is_code_image_name(name: &str) -> bool {
     windows_image_stem(name).eq_ignore_ascii_case("Code")
 }
 
-#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 fn keep_windows_code_row(row: &process::WindowsProcessRow) -> bool {
     let path_s = row
         .exe_path
@@ -323,14 +377,12 @@ fn keep_windows_code_row(row: &process::WindowsProcessRow) -> bool {
     is_code_image_name(&row.name) || is_code_image_name(file_name)
 }
 
-#[cfg(target_os = "windows")]
 fn windows_code_cim_process_script() -> &'static str {
     "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
          Where-Object { $_.Name -eq 'Code.exe' } | \
          ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.ExecutablePath }"
 }
 
-#[cfg(target_os = "windows")]
 fn windows_code_process_rows() -> Vec<process::WindowsProcessRow> {
     let self_pid = std::process::id();
     // 便宜的「有没有在跑」判断放在 CIM 之前：没在跑就不必为「取主进程 exe 路径」
@@ -356,110 +408,9 @@ fn windows_code_process_rows() -> Vec<process::WindowsProcessRow> {
         .collect()
 }
 
-#[cfg(target_os = "macos")]
-fn macos_code_main_patterns() -> Vec<String> {
-    vec!["Visual Studio Code.app/Contents/MacOS".to_string()]
-}
-
-#[cfg_attr(
-    not(any(test, not(any(target_os = "macos", target_os = "windows")))),
-    allow(dead_code)
-)]
-fn linux_cmdline_is_code(cmdline: &str) -> bool {
-    let lower = cmdline.to_ascii_lowercase();
-    if lower.contains("wb-switch") || lower.contains("workbuddy-switch") {
-        return false;
-    }
-    if lower.contains("crashpad") || lower.contains("--type=") {
-        return false;
-    }
-    // 严格排除 Insiders / VSCodium / Cursor / Windsurf 等变体。
-    if lower.contains("code-insiders")
-        || lower.contains("vscodium")
-        || lower.contains("codium")
-        || lower.contains("cursor")
-        || lower.contains("windsurf")
-        || lower.contains("codebuddy")
-    {
-        return false;
-    }
-    // 主进程命令行形如 `/usr/share/code/code …`；辅助进程命令行不含主程序路径。
-    lower.contains("/code/code")
-        || lower.contains("/bin/code")
-        || lower.contains("visual studio code")
-}
-
-#[cfg_attr(
-    not(any(test, not(any(target_os = "macos", target_os = "windows")))),
-    allow(dead_code)
-)]
-fn linux_exe_is_code(exe: &std::path::Path) -> bool {
-    let name = exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .trim();
-    name.eq_ignore_ascii_case("code")
-}
-
-/// 枚举 Linux 上的 Code 进程：`(pid, 可执行文件路径)`。
-///
-/// 可执行文件路径用于关闭后按同一路径重新打开（不依赖 `code` CLI / PATH）；
-/// 读不到 `/proc/<pid>/exe` 时该项为 `None`。
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn linux_code_processes() -> Vec<(u32, Option<PathBuf>)> {
-    let self_pid = std::process::id();
-    let mut rows = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return rows;
-    };
-    for entry in entries.flatten() {
-        let pid: u32 = match entry.file_name().to_string_lossy().parse() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        if pid == self_pid {
-            continue;
-        }
-        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
-        if exe.as_deref().is_some_and(linux_exe_is_code) {
-            rows.push((pid, exe));
-            continue;
-        }
-        let cmdline = match std::fs::read(format!("/proc/{pid}/cmdline")) {
-            Ok(bytes) if !bytes.is_empty() => String::from_utf8_lossy(&bytes).replace('\0', " "),
-            _ => continue,
-        };
-        if linux_cmdline_is_code(&cmdline) {
-            rows.push((pid, exe));
-        }
-    }
-    rows
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn linux_code_pids() -> Vec<u32> {
-    linux_code_processes()
-        .into_iter()
-        .map(|(pid, _)| pid)
-        .collect()
-}
-
 /// VS Code 是否在运行（footer 语义 = GUI 主进程）。
 pub fn is_vscode_running() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let patterns = macos_code_main_patterns();
-        !process::macos_pids_by_patterns(&patterns).is_empty()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        !windows_code_process_rows().is_empty()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        !linux_code_pids().is_empty()
-    }
+    !windows_code_process_rows().is_empty()
 }
 
 /// 状态：是否安装（数据目录存在）、是否运行、是否登录（只读）、当前账号（本地状态文件 + 账号库）。
@@ -522,12 +473,10 @@ const RUNNING_MANUAL_HINT: &str =
 /// **必须在关闭前采集**：编辑器退出后进程表里已无可回溯的启动路径，重开就没依据了。
 #[derive(Debug)]
 struct RunningInstance {
-    /// 命中的相关进程 PID（macOS 主进程层 / Windows 全部 `Code.exe` / Linux Code 进程）。
+    /// 命中的相关进程 PID（Windows 全部 `Code.exe`）。
     pids: Vec<u32>,
-    /// 主进程可执行文件路径（Windows 来自 CIM `ExecutablePath`，Linux 读 `/proc/<pid>/exe`）。
+    /// 主进程可执行文件路径（来自 CIM `ExecutablePath`）。
     main_exe: Option<PathBuf>,
-    /// macOS 由主进程 args 回溯出的 `.app` bundle 路径。
-    macos_bundle: Option<PathBuf>,
 }
 
 impl RunningInstance {
@@ -535,48 +484,17 @@ impl RunningInstance {
         !self.pids.is_empty()
     }
 
-    /// 重开目标：macOS 优先 `.app` bundle，Windows / Linux 用可执行文件路径。
+    /// 重开目标：可执行文件路径。
     fn launch_target(&self) -> Option<&Path> {
-        self.macos_bundle.as_deref().or(self.main_exe.as_deref())
+        self.main_exe.as_deref()
     }
 }
 
-#[cfg(target_os = "macos")]
-fn running_instance() -> RunningInstance {
-    let rows = process::macos_rows_by_patterns(&macos_code_main_patterns());
-    let pids = rows.iter().map(|(pid, _)| *pid).collect();
-    let macos_bundle = rows
-        .iter()
-        .find_map(|(_, args)| process::extract_app_bundle_from_args(args));
-    RunningInstance {
-        pids,
-        main_exe: None,
-        macos_bundle,
-    }
-}
-
-#[cfg(target_os = "windows")]
 fn running_instance() -> RunningInstance {
     let rows = windows_code_process_rows();
     let pids = rows.iter().map(|row| row.pid).collect();
     let main_exe = rows.iter().find_map(|row| row.exe_path.clone());
-    RunningInstance {
-        pids,
-        main_exe,
-        macos_bundle: None,
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn running_instance() -> RunningInstance {
-    let rows = linux_code_processes();
-    let pids = rows.iter().map(|(pid, _)| *pid).collect();
-    let main_exe = rows.iter().find_map(|(_, exe)| exe.clone());
-    RunningInstance {
-        pids,
-        main_exe,
-        macos_bundle: None,
-    }
+    RunningInstance { pids, main_exe }
 }
 
 /// 关闭超时文案：列出剩余 PID 与可操作提示（**不做强杀**）。
@@ -598,152 +516,42 @@ fn close_timeout_error(alive: &[u32]) -> String {
 /// 禁止 `pkill -f` / `pgrep -f` / `taskkill /IM`，一律精确 PID；等待退出不得早退
 /// （确认的是「按主进程模式命中的进程集合为空」，不是「主进程不在」）。
 fn close_vscode(pids: &[u32], timeout_secs: i64) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        // macOS 无需 PID 列表：`osascript quit app id` 走原生退出，等待用的是「主进程模式
-        // 命中的全部进程」（含 Helper 辅助进程，见 close_vscode 的调用方契约）。
-        let _ = pids;
-        let timeout = Duration::from_secs(timeout_secs.max(1) as u64);
-        let started = Instant::now();
-        let patterns = macos_code_main_patterns();
-        // 走原生退出流程：保存提示 / 热退出保护由 VS Code 自己负责。
-        let quit_script = r#"quit app id "com.microsoft.VSCode""#;
-        match process::run_cmd_timeout("osascript", &["-e", quit_script], 10) {
-            Some(out) if !out.status.success() => eprintln!(
-                "[vscode] osascript quit failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ),
-            None => eprintln!("[vscode] osascript quit timed out"),
-            _ => {}
-        }
-        let remaining = timeout
-            .saturating_sub(started.elapsed())
-            .max(Duration::from_millis(100));
-        let alive = if process::wait_macos_main_gone(&patterns, remaining) {
-            Vec::new()
-        } else {
-            // 超时：把仍存活的 PID 报给用户，不做清杀。
-            process::macos_pids_by_patterns(&patterns)
-        };
-        if alive.is_empty() {
-            Ok(())
-        } else {
-            Err(close_timeout_error(&alive))
-        }
+    if pids.is_empty() {
+        return Ok(());
     }
-    #[cfg(target_os = "windows")]
-    {
-        if pids.is_empty() {
-            return Ok(());
-        }
-        // `taskkill /PID /T` **不带 `/F`**：等价 WM_CLOSE，会走保存提示。
-        for pid in pids {
-            let pid_arg = pid.to_string();
-            let _ = process::run_cmd_timeout("taskkill", &["/PID", &pid_arg, "/T"], 10);
-        }
-        let alive =
-            process::wait_windows_pids_gone(pids, Duration::from_secs(timeout_secs.max(1) as u64));
-        if alive.is_empty() {
-            Ok(())
-        } else {
-            Err(close_timeout_error(&alive))
-        }
+    // `taskkill /PID /T` **不带 `/F`**：等价 WM_CLOSE，会走保存提示。
+    for pid in pids {
+        let pid_arg = pid.to_string();
+        let _ = process::run_cmd_timeout("taskkill", &["/PID", &pid_arg, "/T"], 10);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        if pids.is_empty() {
-            Ok(())
-        } else {
-            let args: Vec<String> = std::iter::once("-TERM".to_string())
-                .chain(pids.iter().map(|pid| pid.to_string()))
-                .collect();
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let _ = process::run_cmd_timeout("kill", &arg_refs, 10);
-            let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1) as u64);
-            loop {
-                let alive: Vec<u32> = pids
-                    .iter()
-                    .copied()
-                    .filter(|pid| Path::new(&format!("/proc/{pid}")).exists())
-                    .collect();
-                if alive.is_empty() {
-                    break Ok(());
-                }
-                if Instant::now() >= deadline {
-                    break Err(close_timeout_error(&alive));
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        }
-    }
-}
-
-/// `open` 失败原因：优先 stderr，为空时回退出码。
-#[cfg(target_os = "macos")]
-fn open_error_reason(out: &std::process::Output) -> String {
-    let reason = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if reason.is_empty() {
-        format!("open 退出码 {}", out.status.code().unwrap_or(-1))
+    let alive =
+        process::wait_windows_pids_gone(pids, Duration::from_secs(timeout_secs.max(1) as u64));
+    if alive.is_empty() {
+        Ok(())
     } else {
-        reason
+        Err(close_timeout_error(&alive))
     }
 }
 
 /// 重新打开 VS Code：只用关闭前记录的路径（D8），不依赖 `code` CLI / PATH。
 fn launch_vscode(inst: &RunningInstance) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let bundle = inst
-            .launch_target()
-            .filter(|path| process::is_app_bundle(path))
-            .map(Path::to_path_buf);
-        match bundle {
-            Some(bundle) => {
-                let app = bundle.to_string_lossy().into_owned();
-                match process::run_cmd_timeout("open", &[app.as_str()], 10) {
-                    Some(out) if out.status.success() => Ok(()),
-                    Some(out) => Err(format!(
-                        "重新打开 VS Code 失败: {}（路径: {}）",
-                        open_error_reason(&out),
-                        bundle.display()
-                    )),
-                    None => Err(format!(
-                        "重新打开 VS Code 失败: open 超时（路径: {}）",
-                        bundle.display()
-                    )),
-                }
-            }
-            // 退化：记录不到 bundle 路径时按 bundle id 打开。
-            None => match process::run_cmd_timeout("open", &["-b", "com.microsoft.VSCode"], 10) {
-                Some(out) if out.status.success() => Ok(()),
-                Some(out) => Err(format!(
-                    "重新打开 VS Code 失败: {}",
-                    open_error_reason(&out)
-                )),
-                None => Err("重新打开 VS Code 失败: open 超时".to_string()),
-            },
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let exe = inst
-            .launch_target()
-            .ok_or_else(|| "未能记录 VS Code 可执行文件路径，请手动打开 VS Code".to_string())?
-            .to_path_buf();
-        process::cmd_builder(&exe)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("重新打开 VS Code 失败: {e}（路径: {}）", exe.display()))?;
-        Ok(())
-    }
+    let exe = inst
+        .launch_target()
+        .ok_or_else(|| "未能记录 VS Code 可执行文件路径，请手动打开 VS Code".to_string())?
+        .to_path_buf();
+    process::cmd_builder(&exe)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("重新打开 VS Code 失败: {e}（路径: {}）", exe.display()))?;
+    Ok(())
 }
 
 /// 注入失败的文案映射（D3）：钥匙串 / Safe Storage 缺失时补一条可操作提示。
 fn describe_inject_error(err: String) -> String {
     if err.contains("Safe Storage") || err.contains("Keychain") {
         format!(
-            "注入登录状态失败：{err}\n\n请先手动打开 VS Code 并登录一次 CodeBuddy 插件，确保系统凭据存储中存在「Code Safe Storage」条目后再试。"
+            "注入登录状态失败：{err}\n\n请先手动打开 VS Code 并登录一次 WorkBuddy Code 插件后再试。"
         )
     } else {
         err
@@ -754,13 +562,13 @@ fn describe_inject_error(err: String) -> String {
 fn switch_message(name: &str, restarted: bool, relaunch_error: Option<&str>) -> String {
     match (restarted, relaunch_error) {
         (true, _) => {
-            format!("已写入 VS Code CodeBuddy 插件凭证（{name}），VS Code 已重新打开。")
+            format!("已写入 VS Code WorkBuddy Code 插件凭证（{name}），VS Code 已重新打开。")
         }
         (false, Some(err)) => format!(
-            "已写入 VS Code CodeBuddy 插件凭证（{name}），但自动重新打开 VS Code 失败：{err}；请手动打开 VS Code 生效。"
+            "已写入 VS Code WorkBuddy Code 插件凭证（{name}），但自动重新打开 VS Code 失败：{err}；请手动打开 VS Code 生效。"
         ),
         (false, None) => {
-            format!("已写入 VS Code CodeBuddy 插件凭证（{name}）；请打开 VS Code 生效。")
+            format!("已写入 VS Code WorkBuddy Code 插件凭证（{name}）；请打开 VS Code 生效。")
         }
     }
 }
@@ -775,13 +583,13 @@ pub(crate) fn validate_switch_target(account_id: &str) -> Result<(Value, PathBuf
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
     if account::is_envelope(&acc, "access_token") {
         return Err(
-            "该账号凭据为 WorkBuddy 加密信封态，无法直接注入 VS Code CodeBuddy 插件；\
+            "该账号凭据为 WorkBuddy 加密信封态，无法直接注入 VS Code WorkBuddy Code 插件；\
              请通过「OAuth 扫码登录」重新添加该账号后再切换。"
                 .to_string(),
         );
     }
     let token = get_str(&acc, "access_token")
-        .ok_or_else(|| "账号缺少 access_token，无法注入 VS Code CodeBuddy 插件".to_string())?;
+        .ok_or_else(|| "账号缺少 access_token，无法注入 VS Code WorkBuddy Code 插件".to_string())?;
     if token.is_empty() {
         return Err("账号 access_token 为空".to_string());
     }
@@ -789,7 +597,7 @@ pub(crate) fn validate_switch_target(account_id: &str) -> Result<(Value, PathBuf
     let data_dir = vscode_data_dir().ok_or_else(|| "无法定位 VS Code 数据目录".to_string())?;
     if !data_dir.exists() {
         return Err(format!(
-            "未找到 VS Code 用户数据目录（{}）。请先手动打开 VS Code 并安装 CodeBuddy 插件后重试。",
+            "未找到 VS Code 用户数据目录（{}）。请先手动打开 VS Code 并安装 WorkBuddy Code 插件后重试。",
             data_dir.display()
         ));
     }
@@ -923,7 +731,7 @@ fn switch_account_after_close_inner(
     }))
 }
 
-/// 切换 VS Code CodeBuddy 扩展账号。
+/// 切换 VS Code WorkBuddy Code 扩展账号。
 ///
 /// 时序（design §3）：校验账号 / 目录 / db → 关闭决策（[`close_vscode_for_switch`]：
 /// 运行中且 `restart=false` 报错、`restart=true` 先优雅退出，失败即报错且**不写入**）
@@ -942,11 +750,11 @@ pub fn detect_current_account() -> Result<Value, String> {
         return Ok(json!({
             "ok": true,
             "found": false,
-            "message": "本机 VS Code 未找到 CodeBuddy 插件登录 secret",
+            "message": "本机 VS Code 未找到 WorkBuddy Code 插件登录 secret",
         }));
     };
     let Some((uid, token)) = parse_token_from_secret(&secret) else {
-        return Err("本地 VS Code CodeBuddy 插件登录信息解析失败".to_string());
+        return Err("本地 VS Code WorkBuddy Code 插件登录信息解析失败".to_string());
     };
     if let Some(acc) = match_account_for_token(uid.as_deref(), &token) {
         let id = get_str(&acc, "id").unwrap_or_default();
@@ -965,11 +773,11 @@ pub fn detect_current_account() -> Result<Value, String> {
         "found": true,
         "matched": false,
         "uid": uid,
-        "message": "本机 VS Code 已登录 CodeBuddy 插件，但账号库中无匹配账号；可先用「从本机导入」或扫码登录同步账号后再切换。",
+        "message": "本机 VS Code 已登录 WorkBuddy Code 插件，但账号库中无匹配账号；可先用「从本机导入」或扫码登录同步账号后再切换。",
     }))
 }
 
-/// 当前登录 VS Code CodeBuddy 扩展的账号 uid（用于定位可复制的会话目录）。
+/// 当前登录 VS Code WorkBuddy Code 扩展的账号 uid（用于定位可复制的会话目录）。
 ///
 /// 优先从扩展登录 secret 解析 uid；不可用时回退到本地状态文件记录的账号 id → 账号库 uid。
 /// 任一来源都拿不到时返回 `None`（调用方据此给出「未登录」空态）。
@@ -1013,7 +821,7 @@ mod tests {
         assert_eq!(v["accounts"].as_array().map(|a| a.len()), Some(1));
     }
 
-    /// WorkBuddy 产品域注入 CodeBuddy 扩展前必须规范化：否则扩展把域归为 `selfhosted`
+    /// WorkBuddy 产品域注入 WorkBuddy Code 扩展前必须规范化：否则扩展把域归为 `selfhosted`
     /// （该分支会读「企业版端点」设置）；企业自建域保持原样。
     #[test]
     fn ext_session_json_normalizes_workbuddy_domain() {
@@ -1184,24 +992,6 @@ mod tests {
     }
 
     #[test]
-    fn linux_cmdline_matcher_accepts_code_not_variants() {
-        assert!(linux_cmdline_is_code("/usr/share/code/code --unity-launch"));
-        assert!(linux_cmdline_is_code("/usr/bin/code --no-sandbox"));
-        assert!(linux_exe_is_code(std::path::Path::new(
-            "/usr/share/code/code"
-        )));
-        assert!(!linux_cmdline_is_code("/usr/bin/workbuddy-switch"));
-        assert!(!linux_cmdline_is_code(
-            "/usr/share/code/code --type=gpu-process"
-        ));
-        assert!(!linux_cmdline_is_code("/usr/bin/code-insiders"));
-        assert!(!linux_cmdline_is_code("/opt/codebuddy-cn/codebuddy-cn"));
-        assert!(!linux_exe_is_code(std::path::Path::new(
-            "/usr/bin/code-insiders"
-        )));
-    }
-
-    #[test]
     fn state_db_path_ends_with_state_vscdb() {
         let Some(db) = vscode_ext_state_db_path() else {
             return;
@@ -1212,57 +1002,11 @@ mod tests {
 
     #[test]
     fn target_secret_key_matches_vscode_extension() {
-        use crate::modules::vscode_cn_inject::secret_storage_item_key_for;
+        use crate::modules::vscode_secret::secret_storage_item_key_for;
         assert_eq!(
             secret_storage_item_key_for(&VSCODE_TARGET),
             r#"secret://{"extensionId":"tencent-cloud.coding-copilot","key":"Tencent-Cloud.coding-copilot.new.accessToken"}"#
         );
-    }
-
-    /// macOS 重开依赖关闭前从主进程 args 回溯的 `.app` bundle 路径。
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_code_bundle_is_recovered_from_main_args() {
-        assert_eq!(
-            process::extract_app_bundle_from_args(
-                "/Applications/Visual Studio Code.app/Contents/MacOS/Electron -psn_0_123"
-            ),
-            Some(PathBuf::from("/Applications/Visual Studio Code.app"))
-        );
-        assert_eq!(
-            process::extract_app_bundle_from_args(
-                "/Users/zhou/Applications/Visual Studio Code.app/Contents/MacOS/Electron \
-                 --type=renderer"
-            ),
-            Some(PathBuf::from(
-                "/Users/zhou/Applications/Visual Studio Code.app"
-            ))
-        );
-        // 非 VS Code 进程不得被当成目标
-        assert_eq!(
-            process::extract_app_bundle_from_args("/usr/bin/ssh host"),
-            None
-        );
-    }
-
-    /// 主进程模式必须只命中官方 VS Code（不含 Insiders / CodeBuddy 系）。
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_code_main_patterns_match_code_not_variants() {
-        let patterns = macos_code_main_patterns();
-        let hits = |args: &str| patterns.iter().any(|p| args.contains(p.as_str()));
-        assert!(hits(
-            "/Applications/Visual Studio Code.app/Contents/MacOS/Electron -psn_0_1"
-        ));
-        assert!(!hits(
-            "/Applications/Visual Studio Code - Insiders.app/Contents/MacOS/Electron"
-        ));
-        assert!(!hits(
-            "/Applications/CodeBuddy CN.app/Contents/MacOS/CodeBuddy CN"
-        ));
-        assert!(!hits(
-            "/Applications/CodeBuddy.app/Contents/MacOS/CodeBuddy"
-        ));
     }
 
     #[test]
@@ -1278,7 +1022,6 @@ mod tests {
         RunningInstance {
             pids,
             main_exe: None,
-            macos_bundle: None,
         }
     }
 

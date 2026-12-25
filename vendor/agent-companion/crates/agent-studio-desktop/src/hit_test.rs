@@ -65,8 +65,8 @@ fn logical_point(cursor: (f64, f64), origin: (i32, i32), scale: f64) -> (f64, f6
 #[cfg(target_os = "macos")]
 mod mac {
     use super::*;
-    use block2::RcBlock;
     use crate::background_cursor::BackgroundCursor;
+    use block2::RcBlock;
     use objc2::{rc::Retained, runtime::AnyObject};
     use objc2_app_kit::{NSCursor, NSEvent, NSEventMask, NSWindow};
     use std::{cell::RefCell, ptr::NonNull, rc::Rc};
@@ -77,7 +77,9 @@ mod mac {
         static OWNS_CURSOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     fn release_cursor() {
-        if OWNS_CURSOR.replace(false) { NSCursor::arrowCursor().set(); }
+        if OWNS_CURSOR.replace(false) {
+            NSCursor::arrowCursor().set();
+        }
         BACKGROUND_CURSOR.with(|cursor| cursor.borrow_mut().release());
     }
 
@@ -85,8 +87,13 @@ mod mac {
     // application exit; its close action hides it instead of destroying NSWindow.
     pub fn refresh(pointer: usize, regions: &Regions) {
         let window = unsafe { &*(pointer as *const NSWindow) };
-        if !window.isVisible() { release_cursor(); return; }
-        if NSEvent::pressedMouseButtons() != 0 { return; }
+        if !window.isVisible() {
+            release_cursor();
+            return;
+        }
+        if NSEvent::pressedMouseButtons() != 0 {
+            return;
+        }
         let frame = window.frame();
         let cursor = NSEvent::mouseLocation();
         let x = cursor.x - frame.origin.x;
@@ -99,10 +106,15 @@ mod mac {
                 let acquired = BACKGROUND_CURSOR.with(|cursor| cursor.borrow_mut().acquire());
                 // AppKit caches the last cursor even when WindowServer ignored
                 // it while inactive. Force a transition after taking ownership.
-                if acquired { NSCursor::arrowCursor().set(); }
+                if acquired {
+                    NSCursor::arrowCursor().set();
+                }
                 OWNS_CURSOR.set(true);
-                if region.unwrap().cursor.as_deref() == Some("grab") { NSCursor::openHandCursor().set(); }
-                else { NSCursor::pointingHandCursor().set(); }
+                if region.unwrap().cursor.as_deref() == Some("grab") {
+                    NSCursor::openHandCursor().set();
+                } else {
+                    NSCursor::pointingHandCursor().set();
+                }
             }
             _ => release_cursor(),
         }
@@ -111,7 +123,11 @@ mod mac {
             window.setIgnoresMouseEvents(!hit);
         }
     }
-    pub fn install(pointer: usize, regions: Regions, on_pointer: impl Fn(Option<(f64, f64)>) + 'static) {
+    pub fn install(
+        pointer: usize,
+        regions: Regions,
+        on_pointer: impl Fn(Option<(f64, f64)>) + 'static,
+    ) {
         // A non-focusable WKWebView does not reliably receive DOM hover events.
         // Reuse the AppKit event monitors to forward coordinates without focusing
         // the window, synthesizing clicks, or adding an idle polling loop.
@@ -119,11 +135,26 @@ mod mac {
         let hover_regions = regions.clone();
         let report = Rc::new(move || {
             let window = unsafe { &*(pointer as *const NSWindow) };
-            if NSEvent::pressedMouseButtons() != 0 { return; }
+            if NSEvent::pressedMouseButtons() != 0 {
+                return;
+            }
             let frame = window.frame();
             let cursor = NSEvent::mouseLocation();
-            let point = (cursor.x - frame.origin.x, frame.origin.y + frame.size.height - cursor.y);
-            let current = if window.isVisible() && hover_regions.lock().unwrap().iter().any(|r| r.contains(point.0, point.1)) { Some(point) } else { None };
+            let point = (
+                cursor.x - frame.origin.x,
+                frame.origin.y + frame.size.height - cursor.y,
+            );
+            let current = if window.isVisible()
+                && hover_regions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.contains(point.0, point.1))
+            {
+                Some(point)
+            } else {
+                None
+            };
             if *last.borrow() != current {
                 *last.borrow_mut() = current;
                 on_pointer(current);
@@ -132,7 +163,10 @@ mod mac {
         let mask = NSEventMask::MouseMoved | NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp;
         let global_regions = regions.clone();
         let global_report = report.clone();
-        let global = RcBlock::new(move |_: NonNull<NSEvent>| { refresh(pointer, &global_regions); global_report(); });
+        let global = RcBlock::new(move |_: NonNull<NSEvent>| {
+            refresh(pointer, &global_regions);
+            global_report();
+        });
         let local_regions = regions.clone();
         let local = RcBlock::new(move |event: NonNull<NSEvent>| {
             refresh(pointer, &local_regions);
@@ -277,9 +311,15 @@ mod win {
         }
         // 3. Both sides are fetched fresh, so monitor and scale changes need no
         // invalidation logic. A failing getter just skips the tick.
-        let Some(cursor) = cursor_position() else { return };
-        let Ok(origin) = window.inner_position() else { return };
-        let Ok(scale) = window.scale_factor() else { return };
+        let Some(cursor) = cursor_position() else {
+            return;
+        };
+        let Ok(origin) = window.inner_position() else {
+            return;
+        };
+        let Ok(scale) = window.scale_factor() else {
+            return;
+        };
         let (x, y) = logical_point(cursor, (origin.x, origin.y), scale);
         // 4. Hold the lock only for the scan, never across a window call.
         let hit = match regions.lock() {
@@ -296,11 +336,9 @@ mod win {
     }
 
     fn mouse_button_down() -> bool {
-        [
-            VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2,
-        ]
-        .iter()
-        .any(|key| (unsafe { GetAsyncKeyState(*key as i32) } as u16 & 0x8000) != 0)
+        [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+            .iter()
+            .any(|key| (unsafe { GetAsyncKeyState(*key as i32) } as u16 & 0x8000) != 0)
     }
 
     fn cursor_position() -> Option<(f64, f64)> {
@@ -325,13 +363,15 @@ mod tests {
                 x: 257.0,
                 y: 10.0,
                 width: 52.0,
-                height: 200.0, cursor: None,
+                height: 200.0,
+                cursor: None,
             },
             Region {
                 x: 39.0,
                 y: 45.0,
                 width: 208.0,
-                height: 140.0, cursor: None,
+                height: 140.0,
+                cursor: None,
             },
         ];
         assert!(regions.iter().any(|r| r.contains(275.0, 30.0)));
@@ -345,14 +385,16 @@ mod tests {
             x: f64::NAN,
             y: 0.0,
             width: 10.0,
-            height: 10.0, cursor: None
+            height: 10.0,
+            cursor: None
         }
         .valid());
         assert!(!Region {
             x: 0.0,
             y: 0.0,
             width: -1.0,
-            height: 10.0, cursor: None
+            height: 10.0,
+            cursor: None
         }
         .valid());
     }
@@ -370,14 +412,26 @@ mod tests {
     #[test]
     fn logical_point_divides_the_offset_by_the_scale_factor() {
         assert_eq!(logical_point((110.0, 120.0), (100, 100), 1.0), (10.0, 20.0));
-        assert_eq!(logical_point((225.0, 325.0), (100, 200), 1.25), (100.0, 100.0));
-        assert_eq!(logical_point((300.0, 500.0), (100, 100), 2.0), (100.0, 200.0));
+        assert_eq!(
+            logical_point((225.0, 325.0), (100, 200), 1.25),
+            (100.0, 100.0)
+        );
+        assert_eq!(
+            logical_point((300.0, 500.0), (100, 100), 2.0),
+            (100.0, 200.0)
+        );
     }
     #[test]
     fn logical_point_handles_negative_virtual_screen_coordinates() {
         // A secondary monitor left of / above the primary puts both the window
         // origin and the cursor at negative virtual-screen coordinates.
-        assert_eq!(logical_point((-1800.0, -950.0), (-1920, -1080), 1.0), (120.0, 130.0));
-        assert_eq!(logical_point((-1840.0, -1000.0), (-1920, -1080), 2.0), (40.0, 40.0));
+        assert_eq!(
+            logical_point((-1800.0, -950.0), (-1920, -1080), 1.0),
+            (120.0, 130.0)
+        );
+        assert_eq!(
+            logical_point((-1840.0, -1000.0), (-1920, -1080), 2.0),
+            (40.0, 40.0)
+        );
     }
 }

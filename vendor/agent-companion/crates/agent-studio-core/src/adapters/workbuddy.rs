@@ -208,7 +208,10 @@ pub fn workbuddy_settings_files(home: &Path, custom: &str) -> Vec<PathBuf> {
         } else {
             PathBuf::from(custom)
         };
-        return dir.is_dir().then(|| vec![settings_json(dir)]).unwrap_or_default();
+        return dir
+            .is_dir()
+            .then(|| vec![settings_json(dir)])
+            .unwrap_or_default();
     }
     let mut files = Vec::new();
     let (international, domestic) = workbuddy_config_dirs(home);
@@ -223,7 +226,11 @@ pub fn workbuddy_settings_files(home: &Path, custom: &str) -> Vec<PathBuf> {
 }
 
 pub fn workbuddy_edition(settings_file: &Path) -> &'static str {
-    match settings_file.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+    match settings_file
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
         Some(".workbuddy-ai") => "international",
         _ => "domestic",
     }
@@ -306,8 +313,13 @@ impl Collector {
         }
         let key = format!("workbuddy:{sid}");
         if self.closed_monitor_sessions.contains(&key) {
-            if matches!(event.as_str(), "Stop" | "SessionEnd" | "Interrupt") { return false; }
-            if matches!(event.as_str(), "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PermissionRequest") {
+            if matches!(event.as_str(), "Stop" | "SessionEnd" | "Interrupt") {
+                return false;
+            }
+            if matches!(
+                event.as_str(),
+                "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PermissionRequest"
+            ) {
                 self.closed_monitor_sessions.remove(&key);
             }
         }
@@ -541,8 +553,7 @@ impl Collector {
         // 审批只会发生在回合进行中的会话上；没有活跃会话时不必扫日志
         // （此时候选注入目标也不存在，扫了也无处可用）。
         let active = self.hub.sessions.values().any(|s| {
-            s["source"] == "workbuddy"
-                && matches!(text(&s["status"]).as_str(), "running" | "wait")
+            s["source"] == "workbuddy" && matches!(text(&s["status"]).as_str(), "running" | "wait")
         });
         if !active {
             return;
@@ -629,8 +640,7 @@ impl Collector {
                     self.apply_approval_wait(&session, &tool, &call_id, time);
                 }
                 Some(ApprovalEvent::Settled { call_id }) => {
-                    if let Some(session) = self.workbuddy_log_watch.call_sessions.remove(&call_id)
-                    {
+                    if let Some(session) = self.workbuddy_log_watch.call_sessions.remove(&call_id) {
                         self.apply_approval_settled(&session, &call_id, time);
                     }
                 }
@@ -640,7 +650,11 @@ impl Collector {
     }
 
     fn apply_approval_wait(&mut self, session: &str, tool: &str, call_id: &str, ts: i64) {
-        if !self.hub.sessions.contains_key(&format!("workbuddy:{session}")) {
+        if !self
+            .hub
+            .sessions
+            .contains_key(&format!("workbuddy:{session}"))
+        {
             return; // 只为已跟踪的会话补充信号，不创建幽灵会话
         }
         self.hub.ingest(json!({
@@ -655,7 +669,11 @@ impl Collector {
     }
 
     fn apply_approval_settled(&mut self, session: &str, call_id: &str, ts: i64) {
-        if !self.hub.sessions.contains_key(&format!("workbuddy:{session}")) {
+        if !self
+            .hub
+            .sessions
+            .contains_key(&format!("workbuddy:{session}"))
+        {
             return;
         }
         self.hub.ingest(json!({
@@ -706,10 +724,8 @@ mod approval_log_tests {
 
     #[test]
     fn collects_nested_sdk_rotated_logs() {
-        let root = std::env::temp_dir().join(format!(
-            "astra-workbuddy-logs-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("astra-workbuddy-logs-{}", std::process::id()));
         let conversations = root.join("2026-12-22").join("sdk").join("conversations");
         std::fs::create_dir_all(&conversations).unwrap();
         let rotated = conversations.join("b3df1149-8a3f-4d73-b7a4-c71c46e15762.log.1");

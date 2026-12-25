@@ -5,13 +5,11 @@ import {
   accountVariant,
   normalizeVariant,
   variantAppName,
-  variantCodebuddyIdeName,
   variantDownloadDomain,
   variantIsIntl,
   variantLabel,
   variantSupportsCheckin,
   variantSupportsTravel,
-  variantUsesIntlCodebuddyIde,
 } from "./variant";
 
 describe("normalizeVariant", () => {
@@ -50,11 +48,6 @@ describe("档位文案映射", () => {
     expect(variantAppName("ai")).toBe("WorkBuddy 国际版");
   });
 
-  it("CodeBuddy IDE 名：国际版带后缀", () => {
-    expect(variantCodebuddyIdeName("cn")).toBe("CodeBuddy IDE");
-    expect(variantCodebuddyIdeName("ai")).toBe("CodeBuddy IDE 国际版");
-  });
-
   it("下载域名：国内版 codebuddy.cn / 国际版 workbuddy.ai", () => {
     expect(variantDownloadDomain("cn")).toBe("codebuddy.cn");
     expect(variantDownloadDomain("ai")).toBe("workbuddy.ai");
@@ -83,11 +76,6 @@ describe("档位能力开关", () => {
   it("自动签到两档位均开放", () => {
     expect(variantSupportsCheckin("cn")).toBe(true);
     expect(variantSupportsCheckin("ai")).toBe(true);
-  });
-
-  it("只有国际版切 CodeBuddy.app", () => {
-    expect(variantUsesIntlCodebuddyIde("cn")).toBe(false);
-    expect(variantUsesIntlCodebuddyIde("ai")).toBe(true);
   });
 
   it("档位标记：只有国际版算 INTL", () => {

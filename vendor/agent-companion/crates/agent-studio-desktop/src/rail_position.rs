@@ -106,7 +106,10 @@ pub fn clamp_into_view(window: Rect, areas: &[Rect]) -> Option<(f64, f64)> {
 /// top. The caller clamps the result, so this stays a plain candidate; the
 /// height only matters to that clamp, never to the corner itself.
 pub fn default_position(area: Rect, width: f64, _height: f64) -> (f64, f64) {
-    (area.x + area.width - width - RIGHT_MARGIN, area.y + TOP_MARGIN)
+    (
+        area.x + area.width - width - RIGHT_MARGIN,
+        area.y + TOP_MARGIN,
+    )
 }
 
 /// Startup restore: `None` uses the default position, and the candidate always
@@ -140,7 +143,11 @@ pub fn plan_at(window: &WebviewWindow, generation: u64) -> Result<Option<Move>, 
     match clamp_into_view(rect, &work_areas(window)?) {
         None => Ok(None),
         Some((x, y)) if !correction_is_material(rect.x, rect.y, x, y) => Ok(None),
-        Some((x, y)) => Ok(Some(Move { from: (rect.x, rect.y), to: (x, y), seq: generation })),
+        Some((x, y)) => Ok(Some(Move {
+            from: (rect.x, rect.y),
+            to: (x, y),
+            seq: generation,
+        })),
     }
 }
 
@@ -151,9 +158,18 @@ pub fn reset_plan(window: &WebviewWindow) -> Result<Move, String> {
     let rect = current_rect(window)?;
     let size = (rect.width, rect.height);
     let candidate = default_position(primary_work_area(window)?, size.0, size.1);
-    let target = Rect { x: candidate.0, y: candidate.1, width: size.0, height: size.1 };
+    let target = Rect {
+        x: candidate.0,
+        y: candidate.1,
+        width: size.0,
+        height: size.1,
+    };
     let (x, y) = clamp_into_view(target, &work_areas(window)?).unwrap_or(candidate);
-    Ok(Move { from: (rect.x, rect.y), to: (x, y), seq: bump(&ANIMATION_SEQ) })
+    Ok(Move {
+        from: (rect.x, rect.y),
+        to: (x, y),
+        seq: bump(&ANIMATION_SEQ),
+    })
 }
 
 /// Animates `mv` at roughly 60 fps. `set_position` dispatches to the main
@@ -179,7 +195,10 @@ pub fn glide(window: &WebviewWindow, mv: Move) {
 /// Ease-out cubic: fast at first, settling on the target.
 fn glide_point(from: (f64, f64), to: (f64, f64), t: f64) -> (f64, f64) {
     let eased = 1.0 - (1.0 - t).powi(3);
-    (from.0 + (to.0 - from.0) * eased, from.1 + (to.1 - from.1) * eased)
+    (
+        from.0 + (to.0 - from.0) * eased,
+        from.1 + (to.1 - from.1) * eased,
+    )
 }
 
 fn current_rect(window: &WebviewWindow) -> Result<Rect, String> {
@@ -189,13 +208,30 @@ fn current_rect(window: &WebviewWindow) -> Result<Rect, String> {
         .map_err(|e| e.to_string())?
         .to_logical::<f64>(scale);
     let size = window_size(window)?;
-    Ok(Rect { x: position.x, y: position.y, width: size.0, height: size.1 })
+    Ok(Rect {
+        x: position.x,
+        y: position.y,
+        width: size.0,
+        height: size.1,
+    })
 }
 
-fn move_to(window: &WebviewWindow, candidate: (f64, f64), size: (f64, f64), areas: &[Rect]) -> Result<(), String> {
-    let rect = Rect { x: candidate.0, y: candidate.1, width: size.0, height: size.1 };
+fn move_to(
+    window: &WebviewWindow,
+    candidate: (f64, f64),
+    size: (f64, f64),
+    areas: &[Rect],
+) -> Result<(), String> {
+    let rect = Rect {
+        x: candidate.0,
+        y: candidate.1,
+        width: size.0,
+        height: size.1,
+    };
     let (x, y) = clamp_into_view(rect, areas).unwrap_or(candidate);
-    window.set_position(LogicalPosition::new(x, y)).map_err(|e| e.to_string())
+    window
+        .set_position(LogicalPosition::new(x, y))
+        .map_err(|e| e.to_string())
 }
 
 fn window_scale(window: &WebviewWindow) -> Result<f64, String> {
@@ -211,7 +247,10 @@ fn window_scale(window: &WebviewWindow) -> Result<f64, String> {
 
 fn window_size(window: &WebviewWindow) -> Result<(f64, f64), String> {
     let scale = window_scale(window)?;
-    let size = window.outer_size().map_err(|e| e.to_string())?.to_logical::<f64>(scale);
+    let size = window
+        .outer_size()
+        .map_err(|e| e.to_string())?
+        .to_logical::<f64>(scale);
     if size.width.is_finite() && size.height.is_finite() && size.width > 1.0 && size.height > 1.0 {
         Ok((size.width, size.height))
     } else {
@@ -245,7 +284,12 @@ fn work_area(monitor: &Monitor) -> Option<Rect> {
     }
     let position = monitor.work_area().position.to_logical::<f64>(scale);
     let size = monitor.work_area().size.to_logical::<f64>(scale);
-    let rect = Rect { x: position.x, y: position.y, width: size.width, height: size.height };
+    let rect = Rect {
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
+    };
     usable_area(&rect).then_some(rect)
 }
 
@@ -254,7 +298,12 @@ fn intersection(a: Rect, b: Rect) -> Rect {
     let y = a.y.max(b.y);
     let right = (a.x + a.width).min(b.x + b.width);
     let bottom = (a.y + a.height).min(b.y + b.height);
-    Rect { x, y, width: right - x, height: bottom - y }
+    Rect {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+    }
 }
 
 fn finite_rect(rect: Rect) -> bool {
@@ -274,7 +323,8 @@ fn correction_is_material(current_x: f64, current_y: f64, next_x: f64, next_y: f
 /// to its start edge. Comparisons, not `f64::clamp`, so a non-finite value
 /// cannot assert on the main thread.
 fn axis(value: f64, start: f64, extent: f64, window_extent: f64) -> f64 {
-    if !(value.is_finite() && start.is_finite() && extent.is_finite() && window_extent.is_finite()) {
+    if !(value.is_finite() && start.is_finite() && extent.is_finite() && window_extent.is_finite())
+    {
         return if start.is_finite() { start } else { 0.0 };
     }
     if window_extent >= extent {
@@ -284,7 +334,13 @@ fn axis(value: f64, start: f64, extent: f64, window_extent: f64) -> f64 {
     if !end.is_finite() || end < start {
         return start;
     }
-    if value < start { start } else if value > end { end } else { value }
+    if value < start {
+        start
+    } else if value > end {
+        end
+    } else {
+        value
+    }
 }
 
 fn distance2(window: Rect, area: Rect) -> f64 {
@@ -297,13 +353,23 @@ fn distance2(window: Rect, area: Rect) -> f64 {
 mod tests {
     use super::*;
 
-    const AREA: Rect = Rect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
+    const AREA: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+    };
     const RAIL: (f64, f64) = (368.0, 600.0);
     const RIGHT: f64 = 1920.0 - 368.0;
     const BOTTOM: f64 = 1080.0 - 600.0;
 
     fn window_at(x: f64, y: f64) -> Rect {
-        Rect { x, y, width: RAIL.0, height: RAIL.1 }
+        Rect {
+            x,
+            y,
+            width: RAIL.0,
+            height: RAIL.1,
+        }
     }
 
     #[test]
@@ -313,58 +379,110 @@ mod tests {
 
     #[test]
     fn a_window_past_the_right_edge_is_pulled_back() {
-        assert_eq!(clamp_into_view(window_at(1800.0, 100.0), &[AREA]), Some((RIGHT, 100.0)));
+        assert_eq!(
+            clamp_into_view(window_at(1800.0, 100.0), &[AREA]),
+            Some((RIGHT, 100.0))
+        );
     }
 
     #[test]
     fn a_window_past_the_left_edge_is_pulled_back() {
-        assert_eq!(clamp_into_view(window_at(-500.0, 100.0), &[AREA]), Some((0.0, 100.0)));
+        assert_eq!(
+            clamp_into_view(window_at(-500.0, 100.0), &[AREA]),
+            Some((0.0, 100.0))
+        );
     }
 
     #[test]
     fn a_window_above_the_top_edge_is_pulled_down() {
-        assert_eq!(clamp_into_view(window_at(100.0, -40.0), &[AREA]), Some((100.0, 0.0)));
+        assert_eq!(
+            clamp_into_view(window_at(100.0, -40.0), &[AREA]),
+            Some((100.0, 0.0))
+        );
     }
 
     #[test]
     fn a_window_below_the_bottom_edge_is_pulled_up() {
-        assert_eq!(clamp_into_view(window_at(100.0, 1000.0), &[AREA]), Some((100.0, BOTTOM)));
+        assert_eq!(
+            clamp_into_view(window_at(100.0, 1000.0), &[AREA]),
+            Some((100.0, BOTTOM))
+        );
     }
 
     #[test]
     fn a_window_far_outside_returns_into_the_only_work_area() {
-        assert_eq!(clamp_into_view(window_at(5000.0, 3000.0), &[AREA]), Some((RIGHT, BOTTOM)));
+        assert_eq!(
+            clamp_into_view(window_at(5000.0, 3000.0), &[AREA]),
+            Some((RIGHT, BOTTOM))
+        );
     }
 
     #[test]
     fn a_window_on_an_offset_secondary_area_stays_put() {
-        let secondary = Rect { x: 1920.0, y: 0.0, width: 2560.0, height: 1440.0 };
-        assert_eq!(clamp_into_view(window_at(2100.0, 200.0), &[secondary]), None);
+        let secondary = Rect {
+            x: 1920.0,
+            y: 0.0,
+            width: 2560.0,
+            height: 1440.0,
+        };
+        assert_eq!(
+            clamp_into_view(window_at(2100.0, 200.0), &[secondary]),
+            None
+        );
     }
 
     #[test]
     fn a_window_in_the_gap_between_two_areas_snaps_to_the_closer_one() {
         let left = AREA;
-        let right = Rect { x: 2400.0, y: 0.0, width: 1920.0, height: 1080.0 };
-        assert_eq!(clamp_into_view(window_at(2032.0, 100.0), &[left, right]), Some((2400.0, 100.0)));
+        let right = Rect {
+            x: 2400.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        assert_eq!(
+            clamp_into_view(window_at(2032.0, 100.0), &[left, right]),
+            Some((2400.0, 100.0))
+        );
     }
 
     #[test]
     fn a_window_covered_by_two_adjacent_areas_stays_put() {
         let left = AREA;
-        let right = Rect { x: 1920.0, y: 0.0, width: 1920.0, height: 1080.0 };
-        assert_eq!(clamp_into_view(window_at(1700.0, 100.0), &[left, right]), None);
+        let right = Rect {
+            x: 1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        assert_eq!(
+            clamp_into_view(window_at(1700.0, 100.0), &[left, right]),
+            None
+        );
     }
 
     #[test]
     fn an_area_smaller_than_the_window_aligns_to_its_start_edge() {
-        let tiny = Rect { x: 0.0, y: 0.0, width: 200.0, height: 300.0 };
-        assert_eq!(clamp_into_view(window_at(500.0, 500.0), &[tiny]), Some((0.0, 0.0)));
+        let tiny = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 300.0,
+        };
+        assert_eq!(
+            clamp_into_view(window_at(500.0, 500.0), &[tiny]),
+            Some((0.0, 0.0))
+        );
     }
 
     #[test]
     fn the_default_position_hugs_the_top_right_corner_of_the_area() {
-        let area = Rect { x: 100.0, y: 50.0, width: 1920.0, height: 1080.0 };
+        let area = Rect {
+            x: 100.0,
+            y: 50.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
         assert_eq!(default_position(area, RAIL.0, RAIL.1), (1640.0, 130.0));
         let (x, y) = default_position(area, RAIL.0, RAIL.1);
         assert!(x + RAIL.0 <= area.x + area.width && y + RAIL.1 <= area.y + area.height);
@@ -377,40 +495,97 @@ mod tests {
 
     #[test]
     fn non_finite_geometry_does_not_panic_and_is_ignored() {
-        let nan = Rect { x: f64::NAN, y: 0.0, width: 100.0, height: 100.0 };
-        let infinite = Rect { x: 0.0, y: 0.0, width: f64::INFINITY, height: 100.0 };
+        let nan = Rect {
+            x: f64::NAN,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let infinite = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: f64::INFINITY,
+            height: 100.0,
+        };
         assert_eq!(clamp_into_view(nan, &[AREA]), None);
-        assert_eq!(clamp_into_view(window_at(100.0, 100.0), &[nan, infinite]), None);
-        assert_eq!(clamp_into_view(window_at(5000.0, 3000.0), &[nan, AREA]), Some((RIGHT, BOTTOM)));
+        assert_eq!(
+            clamp_into_view(window_at(100.0, 100.0), &[nan, infinite]),
+            None
+        );
+        assert_eq!(
+            clamp_into_view(window_at(5000.0, 3000.0), &[nan, AREA]),
+            Some((RIGHT, BOTTOM))
+        );
     }
 
     #[test]
     fn a_zero_size_area_cannot_steal_the_closest_center() {
-        let degenerate = Rect { x: 5000.0, y: 3000.0, width: 0.0, height: 0.0 };
-        assert_eq!(clamp_into_view(window_at(5000.0, 3000.0), &[degenerate, AREA]), Some((RIGHT, BOTTOM)));
+        let degenerate = Rect {
+            x: 5000.0,
+            y: 3000.0,
+            width: 0.0,
+            height: 0.0,
+        };
+        assert_eq!(
+            clamp_into_view(window_at(5000.0, 3000.0), &[degenerate, AREA]),
+            Some((RIGHT, BOTTOM))
+        );
     }
 
     #[test]
     fn coverage_within_the_epsilon_stays_and_a_larger_sliver_moves() {
-        let area = Rect { x: 0.0, y: 0.0, width: 1024.0, height: 1.0 };
-        let within = Rect { x: 1.0 / 1024.0, y: 0.0, width: 1024.0, height: 1.0 };
+        let area = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1024.0,
+            height: 1.0,
+        };
+        let within = Rect {
+            x: 1.0 / 1024.0,
+            y: 0.0,
+            width: 1024.0,
+            height: 1.0,
+        };
         assert_eq!(clamp_into_view(within, &[area]), None);
-        let beyond = Rect { x: 1.0 / 512.0, y: 0.0, width: 1024.0, height: 1.0 };
+        let beyond = Rect {
+            x: 1.0 / 512.0,
+            y: 0.0,
+            width: 1024.0,
+            height: 1.0,
+        };
         assert_eq!(clamp_into_view(beyond, &[area]), Some((0.0, 0.0)));
     }
 
     #[test]
     fn overlapping_areas_are_counted_twice_so_a_half_covered_window_stays() {
-        let area = Rect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
-        let window = Rect { x: 50.0, y: 0.0, width: 100.0, height: 100.0 };
+        let area = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let window = Rect {
+            x: 50.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
         assert_eq!(clamp_into_view(window, &[area]), Some((0.0, 0.0)));
         assert_eq!(clamp_into_view(window, &[area, area]), None);
     }
 
     #[test]
     fn an_aligned_window_larger_than_the_area_still_reports_that_point() {
-        let tiny = Rect { x: 0.0, y: 0.0, width: 200.0, height: 300.0 };
-        assert_eq!(clamp_into_view(window_at(0.0, 0.0), &[tiny]), Some((0.0, 0.0)));
+        let tiny = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 300.0,
+        };
+        assert_eq!(
+            clamp_into_view(window_at(0.0, 0.0), &[tiny]),
+            Some((0.0, 0.0))
+        );
     }
 
     #[test]

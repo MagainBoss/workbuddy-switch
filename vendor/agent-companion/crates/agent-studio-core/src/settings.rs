@@ -40,8 +40,25 @@ pub fn validate(v: &Value) -> Result<Value, String> {
     }
     for group in ["monitor", "scene", "notifications", "general", "schedule"] {
         for (key, default) in defaults()[group].as_object().unwrap() {
-            if group == "scene" && ["maxFps", "renderResolution", "showPerformance", "weather", "lightning"].contains(&key.as_str()) && v[group].get(key).is_none() { continue; }
-            if group == "monitor" && ["railVisibleCount", "avatarStyle"].contains(&key.as_str()) && v[group].get(key).is_none() { continue; }
+            if group == "scene"
+                && [
+                    "maxFps",
+                    "renderResolution",
+                    "showPerformance",
+                    "weather",
+                    "lightning",
+                ]
+                .contains(&key.as_str())
+                && v[group].get(key).is_none()
+            {
+                continue;
+            }
+            if group == "monitor"
+                && ["railVisibleCount", "avatarStyle"].contains(&key.as_str())
+                && v[group].get(key).is_none()
+            {
+                continue;
+            }
             let value = &v[group][key];
             if value.is_null() || (default.is_boolean() && !value.is_boolean()) {
                 return Err("配置分组或开关无效".into());
@@ -51,14 +68,34 @@ pub fn validate(v: &Value) -> Result<Value, String> {
     }
     for (g, k, choices) in [
         ("monitor", "avatarStyle", json!(["animal", "bot"])),
-        ("monitor", "railVisibleCount", json!([3,4,5,6,7,8,9,10,11,12,13,14,15,16])),
+        (
+            "monitor",
+            "railVisibleCount",
+            json!([3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+        ),
         ("monitor", "retentionHours", json!([0, 0.5, 24, 168])),
         ("monitor", "assignment", json!(["auto", "fixed"])),
         ("scene", "light", json!(["day", "night", "auto"])),
-        ("scene", "weather", json!(["clear", "overcast", "rain", "downpour", "thunderstorm", "wind", "auto"])),
+        (
+            "scene",
+            "weather",
+            json!([
+                "clear",
+                "overcast",
+                "rain",
+                "downpour",
+                "thunderstorm",
+                "wind",
+                "auto"
+            ]),
+        ),
         ("scene", "speed", json!([1, 2, 4])),
         ("scene", "maxFps", json!([30, 60])),
-        ("scene", "renderResolution", json!(["native", "balanced", "low"])),
+        (
+            "scene",
+            "renderResolution",
+            json!(["native", "balanced", "low"]),
+        ),
         ("scene", "defaultView", json!(["all", "program", "device"])),
         ("general", "mode", json!(["live", "demo"])),
     ] {
@@ -129,8 +166,14 @@ mod frame_rate_tests {
     #[test]
     fn avatar_style_migrates_and_validates() {
         let mut value = defaults();
-        value["monitor"].as_object_mut().unwrap().remove("avatarStyle");
-        assert_eq!(validate(&value).unwrap()["monitor"]["avatarStyle"], "animal");
+        value["monitor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("avatarStyle");
+        assert_eq!(
+            validate(&value).unwrap()["monitor"]["avatarStyle"],
+            "animal"
+        );
         for mode in ["animal", "bot"] {
             value["monitor"]["avatarStyle"] = json!(mode);
             assert_eq!(validate(&value).unwrap()["monitor"]["avatarStyle"], mode);
@@ -141,8 +184,14 @@ mod frame_rate_tests {
     #[test]
     fn render_resolution_migrates_and_validates() {
         let mut value = defaults();
-        value["scene"].as_object_mut().unwrap().remove("renderResolution");
-        assert_eq!(validate(&value).unwrap()["scene"]["renderResolution"], "native");
+        value["scene"]
+            .as_object_mut()
+            .unwrap()
+            .remove("renderResolution");
+        assert_eq!(
+            validate(&value).unwrap()["scene"]["renderResolution"],
+            "native"
+        );
         for mode in ["native", "balanced", "low"] {
             value["scene"]["renderResolution"] = json!(mode);
             assert_eq!(validate(&value).unwrap()["scene"]["renderResolution"], mode);

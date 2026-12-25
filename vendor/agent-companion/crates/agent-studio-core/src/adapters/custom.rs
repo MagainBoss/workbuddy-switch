@@ -37,7 +37,9 @@ impl Collector {
             return self.reject_custom(&requested, "integration_disabled", "该自定义来源已停用");
         }
         let raw = payload.get("payload").cloned().unwrap_or(Value::Null);
-        let size = serde_json::to_vec(&raw).map(|bytes| bytes.len()).unwrap_or(0);
+        let size = serde_json::to_vec(&raw)
+            .map(|bytes| bytes.len())
+            .unwrap_or(0);
         if size as u64 > PAYLOAD_BYTES {
             return self.reject_custom(&requested, "payload_too_large", "载荷超过 1 MiB 上限");
         }
@@ -84,8 +86,8 @@ impl Collector {
     pub fn custom_manage(&mut self, payload: &Value) -> Result<Value, String> {
         match payload["action"].as_str().unwrap_or("") {
             "import" => {
-                let template =
-                    Template::parse(&payload["template"]).map_err(|error| template_error(&error))?;
+                let template = Template::parse(&payload["template"])
+                    .map_err(|error| template_error(&error))?;
                 self.custom_store.import(template, now())?;
                 // The rail hides sessions whose source has no health row. Publish
                 // it now; waiting for the next poll drops the first events.
@@ -201,7 +203,10 @@ impl Collector {
 
     fn record_custom(&mut self, id: &str, outcome: &Outcome) {
         let at = now();
-        let stat = self.custom_stats.entry(id.to_owned()).or_insert((None, None));
+        let stat = self
+            .custom_stats
+            .entry(id.to_owned())
+            .or_insert((None, None));
         stat.0 = Some(at);
         if outcome.is_accepted() {
             stat.1 = Some(at);

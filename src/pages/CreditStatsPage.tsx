@@ -21,7 +21,6 @@ import {
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { DemoAction } from "@/components/demo-action";
 import {
   Card,
   CardContent,
@@ -1953,7 +1952,6 @@ export default function CreditStatsPage() {
     void (async () => {
       // 先渲染本地缓存（后端只读磁盘，不用等网络）
       await load(false);
-      if (api.isDemoMode()) return;
       // 过期只看后端记录的采集时刻：会话内变量每次启动都归零，判断不出
       // 「缓存其实是几小时前采的」，所以刚打开应用时不会自动刷新。
       const collectedAt = cachedStatistics?.officialUsage?.collectedAt ?? 0;
@@ -2031,8 +2029,7 @@ export default function CreditStatsPage() {
               </button>
             ))}
           </div>
-          <DemoAction>
-            <Button
+          <Button
               className="shrink-0"
               variant="outline"
               size="sm"
@@ -2042,7 +2039,6 @@ export default function CreditStatsPage() {
               {loading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
               刷新统计
             </Button>
-          </DemoAction>
         </div>
       </header>
 

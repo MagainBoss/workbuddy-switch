@@ -2,8 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, CheckCircle2, Ellipsis, Folder, Link2, Loader2, MessageCircle, Layers3, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
-import { CodeBuddyCnIdeMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
-import { DemoAction } from "@/components/demo-action";
+import { VscodeExtMark, WorkBuddyMark } from "@/components/product-marks";
 import { GroupDetailPanel } from "@/components/session-group-detail";
 import { SessionTreeList } from "@/components/session-tree";
 import { Button } from "@/components/ui/button";
@@ -27,14 +26,12 @@ const PAGE_SIZE = 8;
 const PAGINATION_HIDE_MAX = 4;
 const CLIENTS: { id: SessionGroupClient; title: string; description: string }[] = [
   { id: "workbuddy", title: "WorkBuddy", description: "含国内版与国际版会话" },
-  { id: "vscodeExt", title: "CodeBuddy 插件", description: "VS Code 扩展会话" },
-  { id: "codebuddyIde", title: "CodeBuddy IDE", description: "国内版 / 国际版独立分组" },
+  { id: "vscodeExt", title: "WorkBuddy Code 插件", description: "VS Code 扩展会话" },
 ];
 
 export default function SessionsPage() {
   const { accounts, fetchAll } = useAccountsStore();
   const [client, setClient] = useState<SessionGroupClient>("workbuddy");
-  const [variantScope, setVariantScope] = useState<WbVariant>("cn");
   const [groups, setGroups] = useState<SessionGroupSummary[]>([]);
   const [storeStatus, setStoreStatus] = useState<"missing" | "ready" | "unavailable">("missing");
   const [storeError, setStoreError] = useState<string | null>(null);
@@ -96,7 +93,7 @@ export default function SessionsPage() {
       return false;
     }
   }
-  const scope = client === "codebuddyIde" ? variantScope : undefined;
+  const scope = undefined;
   const listRequestId = useRef(0);
   const detailRequestId = useRef(0);
   const previewRequestId = useRef(0);
@@ -112,10 +109,7 @@ export default function SessionsPage() {
     const reads = client === "workbuddy"
       ? [api.getStatus("cn").then((status) => ({ variant: "cn" as const, uid: status.current?.uid, running: status.running })),
         api.getStatus("ai").then((status) => ({ variant: "ai" as const, uid: status.current?.uid, running: status.running }))]
-      : client === "codebuddyIde"
-        ? [api.getCodebuddyCnIdeStatus().then((status) => ({ variant: "cn" as const, accountId: status.activeAccountId })),
-          api.getCodebuddyIdeStatus().then((status) => ({ variant: "ai" as const, accountId: status.activeAccountId }))]
-        : [api.getVscodeExtStatus().then((status) => ({ accountId: status.activeAccountId, running: status.running }))];
+      : [api.getVscodeExtStatus().then((status) => ({ accountId: status.activeAccountId, running: status.running }))];
     void Promise.allSettled(reads).then((results) => {
       if (live) setCurrentAccounts(results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []));
     });
@@ -585,7 +579,7 @@ export default function SessionsPage() {
             <TabsList aria-label="会话客户端" className="grid h-auto w-full grid-cols-[repeat(auto-fit,minmax(160px,1fr))] gap-2 bg-transparent p-0">
               {CLIENTS.map((item) => <TabsTrigger key={item.id} value={item.id} className="relative h-auto min-w-0 justify-start gap-3 rounded-lg border border-border bg-background px-3 py-4 text-left hover:border-brand/50 data-[state=active]:border-brand data-[state=active]:bg-brand/5 data-[state=active]:shadow-sm">
                 <ClientMark client={item.id} />
-                <span className="min-w-0"><span className="block truncate text-sm font-semibold text-foreground">{item.title}</span><span className="mt-1 block truncate text-xs font-normal text-muted-foreground">{item.id === "workbuddy" ? "国内版 · 国际版" : item.id === "codebuddyIde" ? "国内版 / 国际版" : "VS Code"}</span></span>
+                <span className="min-w-0"><span className="block truncate text-sm font-semibold text-foreground">{item.title}</span><span className="mt-1 block truncate text-xs font-normal text-muted-foreground">{item.id === "workbuddy" ? "国内版 · 国际版" : "VS Code"}</span></span>
                 {client === item.id && <CheckCircle2 className="absolute right-2 top-2 size-3.5 text-brand" />}
               </TabsTrigger>)}
             </TabsList>
@@ -598,7 +592,6 @@ export default function SessionsPage() {
           </div>
           <div className="my-4 flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
-              {client === "codebuddyIde" && <Select value={variantScope} onValueChange={(value) => { setVariantScope(value as WbVariant); setSelectedGroupId(null); setDetailOpen(false); }}><SelectTrigger size="sm" className="w-32 bg-background text-xs" aria-label="选择 CodeBuddy IDE 档位"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="cn">国内版</SelectItem><SelectItem value="ai">国际版</SelectItem></SelectContent></Select>}
               <Tabs value={statusFilter} onValueChange={setStatusFilter} className="min-w-0 max-w-full gap-0">
                 <TabsList className="h-auto max-w-full flex-wrap justify-start gap-0.5" aria-label="按状态筛选">
                   {statusOptions.filter(([value]) => ["all", "behind", "diverge", "latest"].includes(value) || value === statusFilter || groups.some((group) => group.summaryStatus === value)).map(([value, label]) => <TabsTrigger key={value} value={value} className="h-8 gap-1.5 px-2.5 hover:bg-background/60">
@@ -633,7 +626,7 @@ export default function SessionsPage() {
           {actionBusy && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />正在关闭 VS Code 并处理，请勿关闭本窗口…</p>}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={actionBusy}>取消</AlertDialogCancel>
-            <DemoAction><Button disabled={actionBusy} onClick={() => void confirmRestart()}>{actionBusy ? "处理中…" : restartPrompt?.actionLabel ?? "关闭并继续"}</Button></DemoAction>
+            <Button disabled={actionBusy} onClick={() => void confirmRestart()}>{actionBusy ? "处理中…" : restartPrompt?.actionLabel ?? "关闭并继续"}</Button>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -647,7 +640,7 @@ export default function SessionsPage() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={actionBusy}>取消</AlertDialogCancel>
-            <DemoAction><Button variant="destructive" disabled={actionBusy} onClick={() => void deleteGroup()}>{actionBusy ? "处理中…" : "确认删除关联"}</Button></DemoAction>
+            <Button variant="destructive" disabled={actionBusy} onClick={() => void deleteGroup()}>{actionBusy ? "处理中…" : "确认删除关联"}</Button>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -655,9 +648,8 @@ export default function SessionsPage() {
   );
 }
 
-function ClientMark({ client, variantScope }: { client: SessionGroupClient; variantScope?: WbVariant }) {
-  if (client === "workbuddy") return variantScope === "ai" ? <WorkBuddyAiMark size={34} /> : <WorkBuddyMark size={34} />;
-  if (client === "codebuddyIde") return <CodeBuddyCnIdeMark size={34} />;
+function ClientMark({ client }: { client: SessionGroupClient }) {
+  if (client === "workbuddy") return <WorkBuddyMark size={34} />;
   return <VscodeExtMark size={34} className="text-foreground" />;
 }
 
@@ -702,7 +694,7 @@ function AddLinkedSessionDialog({ client, disabled, onDone, requestRestartConfir
   const supported = client === "workbuddy" || client === "vscodeExt";
   const unsupportedTitle = "当前客户端暂不支持新增关联会话";
   /** 弹窗文案用：来源账号的客户端称呼。 */
-  const clientAccountLabel = client === "workbuddy" ? "WorkBuddy 账号" : "CodeBuddy 插件账号";
+  const clientAccountLabel = client === "workbuddy" ? "WorkBuddy 账号" : "WorkBuddy Code 插件账号";
 
   async function loadSessions(account: AccountMeta) {
     const id = ++requestId.current;
@@ -933,7 +925,7 @@ function AddLinkedSessionDialog({ client, disabled, onDone, requestRestartConfir
               : sessionsError
                 ? <div role="alert" className={`flex flex-col items-center justify-center gap-2 px-3 text-center ${LINKED_TREE_MIN_H}`}><p className="text-sm text-destructive">{sessionsError}</p><Button variant="outline" size="sm" onClick={() => { if (sourceAccount) void loadSessions(sourceAccount); }}>重试</Button></div>
                 : sessions.length === 0
-                  ? <p className={`flex items-center justify-center px-3 text-center text-sm text-muted-foreground ${LINKED_TREE_MIN_H}`}>{client === "vscodeExt" && dataRoot === null ? "未找到插件数据目录：请先打开 VS Code 并登录 CodeBuddy 插件。" : "该账号没有可复制的会话。"}</p>
+                  ? <p className={`flex items-center justify-center px-3 text-center text-sm text-muted-foreground ${LINKED_TREE_MIN_H}`}>{client === "vscodeExt" && dataRoot === null ? "未找到插件数据目录：请先打开 VS Code 并登录 WorkBuddy Code 插件。" : "该账号没有可复制的会话。"}</p>
                   : <SessionTreeList
                     sessions={sessions}
                     selected={selected}
@@ -958,7 +950,7 @@ function AddLinkedSessionDialog({ client, disabled, onDone, requestRestartConfir
         </div>
         <div className="flex shrink-0 gap-2">
           <Button variant="outline" onClick={() => openChange(false)} disabled={busy}>取消</Button>
-          <DemoAction><Button onClick={() => void copyAndLink()} disabled={busy || !sourceAccount || !targetAccountId || sourceAccount.id === targetAccountId || selected.size === 0}>{busy ? <Loader2 className="animate-spin" /> : <Link2 />}{busy ? "处理中…" : "复制并关联"}</Button></DemoAction>
+          <Button onClick={() => void copyAndLink()} disabled={busy || !sourceAccount || !targetAccountId || sourceAccount.id === targetAccountId || selected.size === 0}>{busy ? <Loader2 className="animate-spin" /> : <Link2 />}{busy ? "处理中…" : "复制并关联"}</Button>
         </div>
       </DialogFooter>
     </DialogContent>

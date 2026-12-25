@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useState } from "react";
-import { CircleAlert, ExternalLink, Loader2 } from "lucide-react";
+import { CircleAlert, Loader2 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 
@@ -99,16 +99,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   const variant = accountVariant(account);
   const accountId = account?.id;
 
-  // 监听后端切换进度：桌面端走 Tauri 事件，webui 走 HTTP 轮询
+  // 监听后端切换进度（Tauri 事件）
   useEffect(() => {
-    if (api.isWebui()) {
-      const timer = setInterval(() => {
-        void api.switchProgress().then((p) => {
-          if (p.progress) setProgress(p.progress);
-        });
-      }, 600);
-      return () => clearInterval(timer);
-    }
     let unlisten: (() => void) | undefined;
     listen<{ message: string }>("switch-progress", (e) => {
       setProgress(e.payload.message);
@@ -126,7 +118,6 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     let cancelled = false;
     setSelected(new Set());
     setExpanded(new Set());
-    setPermCheck(null);
     setError("");
     setSessions([]);
     setCurrentUid(null);
@@ -308,55 +299,6 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     }
   }
 
-  /** 打开系统设置授权面板（默认完全磁盘访问），供小白一键跳转。 */
-  async function openPermissionSettings() {
-    try {
-      await api.openPermissionSettings("all_files");
-    } catch (e) {
-      // 打开失败时退化为提示
-      setError(api.asError(e));
-    }
-  }
-
-  /** 权限自检：确认完全磁盘访问是否生效（探针按目标账号档位）。 */
-  const [permCheck, setPermCheck] = useState<string | null>(null);
-  async function runPermissionCheck() {
-    setPermCheck("检测中…");
-    try {
-      const res = await api.checkAuthPermission(accountVariant(account));
-      setPermCheck(res.ok ? `✓ ${res.message}` : `✗ ${res.error}（${res.dir}）`);
-    } catch (e) {
-      setPermCheck(`✗ ${api.asError(e)}`);
-    }
-  }
-
-  // 出现「无权限」错误时，自动每 2s 轮询一次授权状态；用户拖入 app 授权成功后自动恢复
-  useEffect(() => {
-    if (!open || !error.includes("无权限")) return;
-    let cancelled = false;
-    let timer: number | undefined;
-    const check = async () => {
-      try {
-        const res = await api.checkAuthPermission(accountVariant(account));
-        if (res.ok) {
-          if (!cancelled) {
-            setPermCheck("✓ 授权成功，可以重新切换了");
-            setError("");
-          }
-          return;
-        }
-      } catch {
-        /* 忽略中间态 */
-      }
-      if (!cancelled) timer = window.setTimeout(check, 2000);
-    };
-    check();
-    return () => {
-      cancelled = true;
-      if (timer) window.clearTimeout(timer);
-    };
-  }, [error, open, variant]);
-
   const copyCount = selected.size;
   const syncCount = syncSelections.length;
   /** 覆盖项数量：底部摘要据此提示风险。 */
@@ -380,7 +322,6 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
           : syncCount === 0
             ? "未选择同步会话"
             : null;
-  const needsPermission = error.includes("无权限");
   const sessionsEmpty = !loadingSessions && sessions.length === 0;
   const copyHint = loadingSessions
     ? "正在加载会话…"
@@ -470,42 +411,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         <div className="flex min-h-0 flex-col gap-3 overflow-x-hidden overflow-y-auto">
           {/* 常驻提示区：切换错误 / 权限 / 关联检查失败不随 tab 切换隐藏。 */}
           {error && (
-            <Alert variant={needsPermission ? "warning" : "destructive"} className="min-w-0 shrink-0 break-all">
-              <AlertDescription className="min-w-0 break-all">
-                <div className="min-w-0 break-all">{error}</div>
-                {needsPermission && (
-                  <div className="mt-2 space-y-2">
-                    <div className="rounded-md border bg-muted/60 p-3 text-xs text-muted-foreground">
-                      <p className="mb-1 font-medium text-foreground">如何授权（只需 3 步）：</p>
-                      <ol className="list-decimal space-y-1 pl-4">
-                        <li>点击下方「打开完全磁盘访问」</li>
-                        <li>
-                          把 <b>workbuddy-switch.app</b> 从 Finder 拖进面板列表（即使没提示框也直接拖），
-                          打开它的开关
-                        </li>
-                        <li>授权后这里会自动检测到，无需其他操作</li>
-                      </ol>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      <Button variant="outline" size="sm" onClick={openPermissionSettings}>
-                        <ExternalLink />
-                        打开完全磁盘访问
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => void api.revealAppInFinder()}
-                      >
-                        在 Finder 中显示
-                      </Button>
-                      <Button variant="secondary" size="sm" onClick={runPermissionCheck}>
-                        立即检测
-                      </Button>
-                    </div>
-                  </div>
-                )}
-                {permCheck && <div className="mt-2 text-xs">{permCheck}</div>}
-              </AlertDescription>
+            <Alert variant="destructive" className="min-w-0 shrink-0 break-all">
+              <AlertDescription className="min-w-0 break-all">{error}</AlertDescription>
             </Alert>
           )}
           {linksMeta?.error && (

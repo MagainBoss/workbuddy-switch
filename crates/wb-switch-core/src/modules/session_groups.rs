@@ -13,19 +13,16 @@ use crate::modules::session::{SessionPaths, SyncSelection};
 use crate::modules::session_link::{
     ContentState, LinkGroup, LinkMember, MemberState, StoreState, SyncVerdict,
 };
-use crate::modules::vscode_session::{
-    CopyItem, SessionStoreSpec, CODEBUDDY_IDE_STORE, VSCODE_STORE,
-};
+use crate::modules::vscode_session::{CopyItem, SessionStoreSpec, VSCODE_STORE};
 use crate::modules::{
-    account, codebuddy_ide_session, codebuddy_ide_session_sync, config, process, session,
-    session_link, variant::WbVariant, vscode_ext, vscode_session, vscode_session_sync,
+    account, config, process, session, session_link, variant::WbVariant, vscode_ext,
+    vscode_session, vscode_session_sync,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SessionClient {
     Workbuddy,
-    CodebuddyIde,
     VscodeExt,
 }
 
@@ -33,7 +30,6 @@ impl SessionClient {
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "workbuddy" => Ok(Self::Workbuddy),
-            "codebuddyIde" => Ok(Self::CodebuddyIde),
             "vscodeExt" => Ok(Self::VscodeExt),
             _ => Err("不支持的会话客户端".to_string()),
         }
@@ -42,7 +38,6 @@ impl SessionClient {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Workbuddy => "workbuddy",
-            Self::CodebuddyIde => "codebuddyIde",
             Self::VscodeExt => "vscodeExt",
         }
     }
@@ -50,7 +45,6 @@ impl SessionClient {
     fn store_paths(self) -> SessionPaths {
         match self {
             Self::Workbuddy => SessionPaths::for_variant(WbVariant::Cn),
-            Self::CodebuddyIde => SessionPaths::for_codebuddy_ide(),
             Self::VscodeExt => SessionPaths::for_vscode_ext(),
         }
     }
@@ -58,7 +52,6 @@ impl SessionClient {
     fn data_root(self) -> Option<PathBuf> {
         match self {
             Self::Workbuddy => None,
-            Self::CodebuddyIde => codebuddy_ide_session::ide_data_root(),
             Self::VscodeExt => vscode_session::ext_data_root(),
         }
     }
@@ -66,21 +59,13 @@ impl SessionClient {
     fn store_spec(self) -> Option<SessionStoreSpec> {
         match self {
             Self::Workbuddy => None,
-            Self::CodebuddyIde => Some(CODEBUDDY_IDE_STORE),
             Self::VscodeExt => Some(VSCODE_STORE),
         }
     }
 
-    fn validate_scope(self, scope: Option<WbVariant>) -> Result<(), String> {
-        match (self, scope) {
-            (Self::CodebuddyIde, Some(_)) | (Self::Workbuddy | Self::VscodeExt, None) => Ok(()),
-            (Self::CodebuddyIde, None) => {
-                Err("CodeBuddy IDE 请求必须指定 cn 或 ai 档位".to_string())
-            }
-            (Self::Workbuddy | Self::VscodeExt, Some(_)) => {
-                Err("只有 CodeBuddy IDE 支持档位筛选".to_string())
-            }
-        }
+    fn validate_scope(self, _scope: Option<WbVariant>) -> Result<(), String> {
+        // WorkBuddy 与 WorkBuddy Code 插件均使用统一数据仓，不支持按档位筛选。
+        Ok(())
     }
 }
 
@@ -293,9 +278,6 @@ pub fn sync_unify_batch(
         }
         SessionClient::VscodeExt => {
             sync_unify_batch_vscode(scope, group_id, source_member_id, targets, restart)
-        }
-        SessionClient::CodebuddyIde => {
-            Err("仅 WorkBuddy 与 CodeBuddy 插件会话支持整组统一".to_string())
         }
     }
 }
@@ -673,7 +655,7 @@ pub fn add_member(
                 "report": report,
             }))
         }
-        SessionClient::CodebuddyIde | SessionClient::VscodeExt => {
+        SessionClient::VscodeExt => {
             let variant = scope.unwrap_or_else(|| account::variant_of(&target));
             let _operation_lock = session_link::try_acquire_client_ops_lock(&paths)?;
             // Recheck under the operation lock: the underlying IDE/plugin copy kernels are not idempotent.
@@ -699,14 +681,6 @@ pub fn add_member(
                 return Ok(
                     json!({ "status": "alreadyLinked", "client": client.as_str(), "groupId": group_id, "targetAccountId": target_account_id }),
                 );
-            }
-            if client == SessionClient::CodebuddyIde {
-                let flavor = ide_flavor(variant);
-                if flavor.is_running() {
-                    return Err(
-                        "检测到 CodeBuddy IDE 正在运行，请先完全退出后再添加关联账号。".to_string(),
-                    );
-                }
             }
             let root = client
                 .data_root()
@@ -736,35 +710,15 @@ pub fn add_member(
                 &[target_uid.as_str()],
             )?;
             let result = (|| -> Result<Value, String> {
-                let (report, link_errors) = match client {
-                    SessionClient::CodebuddyIde => {
-                        let backup_root = paths
-                            .backup_root()
-                            .join(spec.backup_kind)
-                            .join(config::utc_iso());
-                        let report = codebuddy_ide_session::copy_codebuddy_ide_sessions_in(
-                            &root,
-                            &backup_root,
-                            &source.uid,
-                            &target_uid,
-                            &[item],
-                        )?;
-                        let link_errors = codebuddy_ide_session_sync::register_copied_sessions(
-                            &root, &paths, variant, &report,
-                        );
-                        (report, link_errors)
-                    }
-                    SessionClient::VscodeExt => plugin_copy_and_register(
-                        spec,
-                        &root,
-                        &paths,
-                        variant,
-                        &source.uid,
-                        &target_uid,
-                        &[item],
-                    )?,
-                    SessionClient::Workbuddy => unreachable!(),
-                };
+                let (report, link_errors) = plugin_copy_and_register(
+                    spec,
+                    &root,
+                    &paths,
+                    variant,
+                    &source.uid,
+                    &target_uid,
+                    &[item],
+                )?;
                 let copied = report
                     .get("copied")
                     .and_then(Value::as_array)
@@ -837,7 +791,7 @@ pub fn copy_linked_sessions(
     }
     let root = client
         .data_root()
-        .ok_or_else(|| "未找到 VS Code CodeBuddy 插件数据目录".to_string())?;
+        .ok_or_else(|| "未找到 VS Code WorkBuddy Code 插件数据目录".to_string())?;
     let spec = client
         .store_spec()
         .ok_or_else(|| "插件数据仓不可用".to_string())?;
@@ -1083,20 +1037,6 @@ fn preview_resolved_pair(
         SessionClient::Workbuddy => {
             session::session_links_preview_cross(&pair.source_account, &pair.target_account)?
         }
-        SessionClient::CodebuddyIde => {
-            let variant = scope.ok_or_else(|| "CodeBuddy IDE 缺少档位".to_string())?;
-            let root = client
-                .data_root()
-                .ok_or_else(|| "未找到 CodeBuddy IDE 会话数据目录".to_string())?;
-            vscode_session_sync::links_preview_in_for_variant(
-                CODEBUDDY_IDE_STORE,
-                &root,
-                &paths,
-                &pair.source.uid,
-                &pair.target_account,
-                variant,
-            )?
-        }
         SessionClient::VscodeExt => {
             let root = client
                 .data_root()
@@ -1273,7 +1213,7 @@ fn prepare_editor_window(
         SessionClient::VscodeExt => {
             VscodeEditorGuard::prepare(restart, manual_hint, target_uids).map(Some)
         }
-        SessionClient::Workbuddy | SessionClient::CodebuddyIde => Ok(None),
+        SessionClient::Workbuddy => Ok(None),
     }
 }
 
@@ -1313,7 +1253,7 @@ fn settle_editor_window(
 
 fn run_pair_sync(
     client: SessionClient,
-    scope: Option<WbVariant>,
+    _scope: Option<WbVariant>,
     pair: &PairContext,
     selections: &[SyncSelection],
     editor_prepared: bool,
@@ -1322,25 +1262,6 @@ fn run_pair_sync(
     let report = match client {
         SessionClient::Workbuddy => {
             session::sync_sessions_cross(&pair.source_account, &pair.target_account, selections)?
-        }
-        SessionClient::CodebuddyIde => {
-            let variant = scope.ok_or_else(|| "CodeBuddy IDE 缺少档位".to_string())?;
-            let _operation_lock = session_link::try_acquire_client_ops_lock(&paths)?;
-            if ide_flavor(variant).is_running() {
-                return Err("检测到 CodeBuddy IDE 正在运行，请先完全退出后再同步会话。".to_string());
-            }
-            let root = client
-                .data_root()
-                .ok_or_else(|| "未找到 CodeBuddy IDE 会话数据目录".to_string())?;
-            vscode_session_sync::sync_selected_in_for_variant(
-                CODEBUDDY_IDE_STORE,
-                &root,
-                &paths,
-                &pair.source.uid,
-                &pair.target_account,
-                selections,
-                variant,
-            )?
         }
         SessionClient::VscodeExt => {
             let _operation_lock = session_link::try_acquire_client_ops_lock(&paths)?;
@@ -1421,24 +1342,20 @@ fn validate_target_compatibility(
     target: &Value,
 ) -> Result<(), String> {
     match client {
-        SessionClient::Workbuddy => Ok(()),
-        SessionClient::CodebuddyIde => {
-            let expected = scope.ok_or_else(|| "CodeBuddy IDE 缺少档位".to_string())?;
-            if account::variant_of(target) != expected {
-                return Err("目标账号与当前 CodeBuddy IDE 档位不兼容".to_string());
-            }
+        // WorkBuddy 与插件均使用统一数据仓，不按档位/区域做兼容筛选。
+        SessionClient::Workbuddy | SessionClient::VscodeExt => {
+            let _ = (scope, target);
             Ok(())
         }
-        // The plugin uses one account-scoped store across account regions.
-        SessionClient::VscodeExt => Ok(()),
     }
 }
 
-fn group_is_in_scope(client: SessionClient, scope: Option<WbVariant>, group: &LinkGroup) -> bool {
-    match client {
-        SessionClient::CodebuddyIde => Some(group.variant) == scope,
-        SessionClient::Workbuddy | SessionClient::VscodeExt => true,
-    }
+fn group_is_in_scope(
+    _client: SessionClient,
+    _scope: Option<WbVariant>,
+    _group: &LinkGroup,
+) -> bool {
+    true
 }
 
 fn account_by_uid(accounts: &[Value], uid: &str) -> Option<Value> {
@@ -1446,13 +1363,6 @@ fn account_by_uid(accounts: &[Value], uid: &str) -> Option<Value> {
         .iter()
         .find(|account| account::get_str(account, "uid").as_deref() == Some(uid))
         .cloned()
-}
-
-fn ide_flavor(variant: WbVariant) -> codebuddy_ide_session::IdeFlavor {
-    match variant {
-        WbVariant::Cn => codebuddy_ide_session::IdeFlavor::Cn,
-        WbVariant::Ai => codebuddy_ide_session::IdeFlavor::Intl,
-    }
 }
 
 fn group_payload(
@@ -1858,7 +1768,7 @@ fn member_snapshot(
                 content,
             )
         }
-        SessionClient::CodebuddyIde | SessionClient::VscodeExt => {
+        SessionClient::VscodeExt => {
             let variant = session_link::member_variant(group, member);
             let rows = cache
                 .entry((variant.as_str().to_string(), member.uid.clone()))
@@ -2294,29 +2204,17 @@ mod tests {
         assert!(SessionClient::parse("CodeBuddy").is_err());
         assert!(SessionClient::Workbuddy
             .validate_scope(Some(WbVariant::Ai))
-            .is_err());
-        assert!(SessionClient::CodebuddyIde.validate_scope(None).is_err());
-        assert!(SessionClient::CodebuddyIde
-            .validate_scope(Some(WbVariant::Ai))
+            .is_ok());
+        assert!(SessionClient::VscodeExt
+            .validate_scope(Some(WbVariant::Cn))
             .is_ok());
     }
 
     #[test]
-    fn plugin_accepts_both_regions_while_ide_requires_matching_region() {
+    fn plugin_accepts_both_regions() {
         for variant in [WbVariant::Cn, WbVariant::Ai] {
             let target = json!({ "uid": "target", "variant": variant.as_str() });
             assert!(validate_target_compatibility(SessionClient::VscodeExt, None, &target).is_ok());
-            for scope in [WbVariant::Cn, WbVariant::Ai] {
-                assert_eq!(
-                    validate_target_compatibility(
-                        SessionClient::CodebuddyIde,
-                        Some(scope),
-                        &target
-                    )
-                    .is_ok(),
-                    scope == variant
-                );
-            }
         }
     }
 
@@ -2633,26 +2531,16 @@ mod tests {
 
     #[test]
     fn delete_group_rejects_invalid_scope_combinations() {
-        let vscode =
-            delete_group(SessionClient::VscodeExt, Some(WbVariant::Ai), "g-1").unwrap_err();
-        assert!(vscode.contains("只有 CodeBuddy IDE"));
-        let workbuddy =
-            delete_group(SessionClient::Workbuddy, Some(WbVariant::Cn), "g-1").unwrap_err();
-        assert!(workbuddy.contains("只有 CodeBuddy IDE"));
-        let ide = delete_group(SessionClient::CodebuddyIde, None, "g-1").unwrap_err();
-        assert!(ide.contains("必须指定 cn 或 ai"));
+        // 不支持按档位筛选；传入 scope 不报错，但 store 不存在时仍返回「不存在」。
+        let error = delete_group(SessionClient::VscodeExt, Some(WbVariant::Ai), "g-1").unwrap_err();
+        assert!(error.contains("会话关联组不存在"), "{error}");
     }
 
     #[test]
     fn unlink_rejects_invalid_scope_combinations() {
-        let vscode =
+        let error =
             remove_member(SessionClient::VscodeExt, Some(WbVariant::Ai), "g-1", "m-a").unwrap_err();
-        assert!(vscode.contains("只有 CodeBuddy IDE"));
-        let workbuddy =
-            remove_member(SessionClient::Workbuddy, Some(WbVariant::Cn), "g-1", "m-a").unwrap_err();
-        assert!(workbuddy.contains("只有 CodeBuddy IDE"));
-        let ide = remove_member(SessionClient::CodebuddyIde, None, "g-1", "m-a").unwrap_err();
-        assert!(ide.contains("必须指定 cn 或 ai"));
+        assert!(error.contains("会话关联组不存在"), "{error}");
     }
 
     #[test]

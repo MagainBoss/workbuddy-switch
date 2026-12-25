@@ -40,14 +40,11 @@ import { SUPPORTED_TOOLS, setToolEnabled, useSupportedTools, type ToolId } from 
 import type {
   AccountMeta,
   AppNotification,
-  AutoRotateConfig,
   CheckinConfig,
   CheckinLog,
   GithubConfig,
   RateLimitConfig,
   RateLimitHookStatus,
-  RotateLog,
-  RotateStatus,
   TravelConfig,
   UpdateInfo,
 } from "@/lib/types";
@@ -55,10 +52,9 @@ import { GITHUB_RELEASE_URL, GITHUB_REPOSITORY_URL, openReleaseUrl } from "@/lib
 import { useUpdateState } from "@/lib/use-update-state";
 import { changeCompanionEnabled, reloadCompanionEnabled, useCompanionEnabled } from "@/lib/use-companion-enabled";
 import { cn } from "@/lib/utils";
-import { accountVariant, variantSupportsCheckin, variantSupportsTravel, variantUsesIntlCodebuddyIde } from "@/lib/variant";
+import { accountVariant, variantSupportsCheckin, variantSupportsTravel } from "@/lib/variant";
 import { UpdateInstallDialog } from "@/components/update-install-dialog";
-import { DemoAction } from "@/components/demo-action";
-import { CodeBuddyAiIdeMark, CodeBuddyCnIdeMark, CodeBuddyMark, JetbrainsMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
+import { VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
 import { useAccountsStore } from "@/stores/accounts";
 
 interface SettingsGroupProps {
@@ -135,7 +131,7 @@ function SettingsFieldRow({
         )}
       </div>
       <div className="flex min-w-0 w-full shrink-0 justify-end sm:w-auto">
-        {operational ? <DemoAction className="w-full sm:w-auto">{children as ReactElement}</DemoAction> : children}
+        {operational ? (children as ReactElement) : children}
       </div>
     </SettingsRow>
   );
@@ -343,17 +339,6 @@ const CHECKIN_NUMBER_FIELDS = {
 } as const satisfies Record<string, NumberFieldSpec>;
 
 type CheckinNumberKey = keyof typeof CHECKIN_NUMBER_FIELDS;
-
-/** 轮换数字参数。 */
-const ROTATE_NUMBER_FIELDS = {
-  check_interval_minutes: { label: "检查间隔", min: 1, max: 1440 },
-  cooldown_minutes: { label: "切换冷却", min: 1, max: 1440 },
-  min_gap_hours: { label: "到期差异阈值", min: 0, max: 720 },
-  min_urgency_hours: { label: "到期紧迫阈值", min: 0, max: 720 },
-  min_remaining_credits: { label: "最小剩余积分", min: 0 },
-} as const satisfies Record<string, NumberFieldSpec>;
-
-type RotateNumberKey = keyof typeof ROTATE_NUMBER_FIELDS;
 
 /** 自动签到配置 + 一键签到 + 日志（含自动旅行行）。 */
 function AutoCheckinCard() {
@@ -628,18 +613,14 @@ function AutoCheckinCard() {
                 description="为允许自动签到的账号核验状态并补签；可在下方按账号关闭"
                 actions={
                   <>
-                    <DemoAction>
-                      <Switch
+                    <Switch
                         aria-label="启用自动签到"
                         checked={cfg.enabled}
                         onCheckedChange={onToggleEnabled}
                       />
-                    </DemoAction>
-                    <DemoAction>
-                      <Button size="sm" variant="outline" onClick={checkinAllNow} disabled={busy || saving}>
+                    <Button size="sm" variant="outline" onClick={checkinAllNow} disabled={busy || saving}>
                         {busy ? <Loader2 className="animate-spin" /> : <CircleCheck />}全部立即签到
                       </Button>
-                    </DemoAction>
                   </>
                 }
               >
@@ -656,28 +637,23 @@ function AutoCheckinCard() {
                   >
                     <div className="flex min-w-0 w-full flex-col items-end gap-1 sm:w-auto">
                       <div className="flex min-w-0 w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
-                        <DemoAction className="min-w-0 flex-1 sm:flex-none">
-                          <TimePicker
+                        <TimePicker
                             className="min-w-0 flex-1 sm:flex-none"
                             value={cfg.checkin_start}
                             hourLabel="签到开始时间（小时）"
                             minuteLabel="签到开始时间（分钟）"
                             onChange={(v) => onWindowChange("checkin_start", v)}
                           />
-                        </DemoAction>
                         <span className="shrink-0 text-xs text-muted-foreground">至</span>
-                        <DemoAction className="min-w-0 flex-1 sm:flex-none">
-                          <TimePicker
+                        <TimePicker
                             className="min-w-0 flex-1 sm:flex-none"
                             value={cfg.checkin_end}
                             hourLabel="签到结束时间（小时）"
                             minuteLabel="签到结束时间（分钟）"
                             onChange={(v) => onWindowChange("checkin_end", v)}
                           />
-                        </DemoAction>
                         {(cfg.checkin_start || cfg.checkin_end) && (
-                          <DemoAction>
-                            <Button
+                          <Button
                               size="sm"
                               variant="ghost"
                               className="shrink-0"
@@ -685,7 +661,6 @@ function AutoCheckinCard() {
                             >
                               清除
                             </Button>
-                          </DemoAction>
                         )}
                       </div>
                       {windowIssue && (
@@ -735,13 +710,11 @@ function AutoCheckinCard() {
                           <span className="min-w-0 flex-1 truncate text-xs leading-4" title={name}>
                             {name}
                           </span>
-                          <DemoAction>
-                            <Switch
+                          <Switch
                               checked={!excludedIds.has(account.id)}
                               onCheckedChange={(allowed) => onAutoCheckinChange(account, allowed)}
                               aria-label={`${name}参与自动签到`}
                             />
-                          </DemoAction>
                         </div>
                       );
                     })
@@ -872,426 +845,6 @@ function AutoTravelRow() {
     </SettingsFieldRow>
   );
 }
-
-/** 自动轮换配置（CodeBuddy CLI）+ 手动检查 + 日志。 */
-function AutoRotateCard() {
-  const [cfg, setCfg] = useState<AutoRotateConfig | null>(null);
-  const [status, setStatus] = useState<RotateStatus | null>(null);
-  /** 显示草稿的同步镜像：事件回调与异步回读都要读最新值，state 只负责渲染。 */
-  const draftRef = useRef<AutoRotateConfig | null>(null);
-  /** 最近一次落盘的配置：即时落盘以它为提交基准。 */
-  const savedRef = useRef<AutoRotateConfig | null>(null);
-  /** 待提交编辑：同一次交互里的连续触发合并为一份最新快照。 */
-  const pendingRef = useRef<SaveCommit<AutoRotateConfig> | null>(null);
-  /** 提交链：串行发送，避免先发的那份（不含后一次编辑）后到达覆盖新值。 */
-  const chainRef = useRef<Promise<void>>(Promise.resolve());
-  /** 数字输入框草稿文本：只覆盖正在编辑的字段，失焦提交后清空。 */
-  const [numDraft, setNumDraft] = useState<Partial<Record<RotateNumberKey, string>>>({});
-  /** 手风琴展开的面板：参数区 / 轮换日志，默认全部收起；开关行与操作行常驻。 */
-  const [openSections, setOpenSections] = useState<string[]>([]);
-  const logsOpen = openSections.includes("logs");
-  const [logs, setLogs] = useState<RotateLog[] | null>(null);
-  const [logsError, setLogsError] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    void loadConfig();
-  }, []);
-
-  // 日志懒加载：展开时才请求，每次展开重新拉取；收起态无可见列表，不请求。
-  useEffect(() => {
-    if (!logsOpen) return;
-    let cancelled = false;
-    void loadLogs(() => cancelled);
-    return () => {
-      cancelled = true;
-    };
-  }, [logsOpen]);
-
-  async function loadConfig() {
-    try {
-      const [c, s] = await Promise.all([api.getAutoRotateConfig(), api.getRotateStatus()]);
-      savedRef.current = c;
-      updateCfg(c);
-      setStatus(s);
-    } catch (e) {
-      toast.error("自动轮换配置加载失败", { description: api.asError(e) });
-    }
-  }
-
-  async function loadLogs(isCancelled?: () => boolean) {
-    setLogsError("");
-    try {
-      const res = await api.getRotateLogs();
-      if (!isCancelled?.()) setLogs(res.logs);
-    } catch (e) {
-      if (isCancelled?.()) return;
-      setLogs(null);
-      setLogsError(api.asError(e));
-    }
-  }
-
-  /** 更新显示草稿（state 供渲染，ref 供事件回调与异步回读读最新值）。 */
-  function updateCfg(next: AutoRotateConfig) {
-    draftRef.current = next;
-    setCfg(next);
-  }
-
-  /** 即时落盘：编辑先合并成一份最新快照，再串行提交（失败回滚到已确认配置）。 */
-  function enqueueRotateSave(
-    edits: Partial<AutoRotateConfig>,
-    success?: SaveCommit<AutoRotateConfig>["success"],
-  ) {
-    if (!savedRef.current) return;
-    const pending = pendingRef.current;
-    pendingRef.current = { edits: { ...pending?.edits, ...edits }, success: success ?? pending?.success };
-    chainRef.current = chainRef.current.then(flushRotateSave);
-  }
-
-  async function flushRotateSave() {
-    const commit = pendingRef.current;
-    pendingRef.current = null;
-    const saved = savedRef.current;
-    if (!commit || !saved) return;
-    try {
-      const next = await api.saveAutoRotateConfig({ ...saved, ...commit.edits });
-      savedRef.current = next;
-      // 回读值只在没有更新编辑排队时才覆盖显示，避免顶掉刚做出的改动。
-      if (!pendingRef.current) updateCfg(next);
-      if (commit.success) {
-        toast.success(commit.success.title, { description: commit.success.description });
-      }
-    } catch (e) {
-      updateCfg(saved);
-      toast.error("自动轮换设置保存失败", { description: api.asError(e) });
-    }
-  }
-
-  /** 主开关：拨动即落盘，失败回滚到上一份已确认配置。 */
-  function onToggleEnabled(enabled: boolean) {
-    const current = draftRef.current;
-    if (!current) return;
-    updateCfg({ ...current, enabled });
-    enqueueRotateSave({ enabled }, { title: enabled ? "自动轮换已开启" : "自动轮换已关闭" });
-  }
-
-  /** 数字参数：失焦 / 回车提交；空值回退原值，越界收敛，与落盘值相同则不发请求。 */
-  function onNumberCommit(key: RotateNumberKey, raw: string) {
-    const current = draftRef.current;
-    const saved = savedRef.current;
-    if (!current || !saved) return;
-    const field = ROTATE_NUMBER_FIELDS[key];
-    const value = resolveNumberInput(raw, field);
-    clearNumDraft(key);
-    const next = { ...current };
-    next[key] = value ?? saved[key];
-    updateCfg(next);
-    if (value === null) {
-      toast.error(numberInputHint(field));
-      return;
-    }
-    if (value === saved[key]) return;
-    const edits: Partial<AutoRotateConfig> = {};
-    edits[key] = value;
-    enqueueRotateSave(edits, { title: `${field.label}已保存` });
-  }
-
-  /** 数字输入框：输入期间只改本地草稿文本，失焦 / 回车才提交。 */
-  function onNumberChange(key: RotateNumberKey, text: string) {
-    setNumDraft((prev) => ({ ...prev, [key]: text }));
-  }
-
-  function clearNumDraft(key: RotateNumberKey) {
-    setNumDraft((prev) => {
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
-  }
-
-  async function runNow() {
-    setBusy(true);
-    try {
-      const res = await api.runRotate();
-      // webui 没有事件通道：手动检查的推迟提示只能从返回值里取（桌面端由
-      // `rotate-deferred` 事件统一弹出，避免同一件事弹两次）。
-      if (api.isWebui() && res.notify?.body) {
-        toast.warning("自动轮换已推迟", { description: res.notify.body, duration: 10_000 });
-      }
-      const text =
-        res.status === "switched"
-          ? `已切换到 ${res.to ?? "目标账号"}`
-          : res.status === "disabled"
-            ? "自动轮换未启用（请在下方开启后重试）"
-            : (res.reason ?? `检查完成：${res.status}`);
-      if (res.status === "error") toast.error(text);
-      else toast.success(text);
-      void loadConfig();
-      if (logsOpen) void loadLogs();
-    } catch (e) {
-      toast.error("轮换检查失败", { description: api.asError(e) });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function actionLabel(action: string): { text: string; tone: "success" | "warning" | "error" } {
-    switch (action) {
-      case "switched":
-        return { text: "已切换", tone: "success" };
-      case "skipped":
-        return { text: "未切换", tone: "warning" };
-      case "disabled":
-        return { text: "未启用", tone: "warning" };
-      case "error":
-        return { text: "出错", tone: "error" };
-      default:
-        return { text: action, tone: "warning" };
-    }
-  }
-
-  return (
-    <SettingsGroup
-      id="settings-auto-rotate"
-      title="CodeBuddy CLI 自动轮换"
-    >
-      <CardContent className="space-y-0 p-0">
-        {status && (
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-border/60 bg-muted/25 px-4 py-3 text-xs text-muted-foreground sm:px-5">
-            <span>
-              当前 CLI 账号：
-              <b className="text-foreground">{status.activeAccountName ?? "未配置"}</b>
-            </span>
-            {status.lastCheckAt && <span>上次检查 {formatTime(status.lastCheckAt)}</span>}
-            {status.lastSwitchAt && <span>上次切换 {formatTime(status.lastSwitchAt)}</span>}
-            {!status.cliConfigured && (
-              <span className="text-destructive">未接入 CodeBuddy CLI（请先到账号页安装 helper）</span>
-            )}
-          </div>
-        )}
-
-        <Accordion type="multiple" value={openSections} onValueChange={setOpenSections}>
-        {cfg ? (
-          <>
-            <AccordionSettingsRow
-              value="params"
-              label="启用自动轮换"
-              description="开启后按设定的间隔自动检查并切换 CodeBuddy CLI 账号"
-              actions={
-                <>
-                  <DemoAction>
-                    <Switch
-                      aria-label="启用自动轮换"
-                      checked={cfg.enabled}
-                      onCheckedChange={onToggleEnabled}
-                    />
-                  </DemoAction>
-                  <DemoAction>
-                    <Button size="sm" variant="outline" onClick={runNow} disabled={busy}>
-                      {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}立即检查一次
-                    </Button>
-                  </DemoAction>
-                </>
-              }
-            >
-              <div className={INSET_PANEL}>
-                <NumberSettingRow
-                  className={PANEL_ROW}
-                  id="ar-interval"
-                  spec={ROTATE_NUMBER_FIELDS.check_interval_minutes}
-                  description="分钟"
-                  value={numDraft.check_interval_minutes ?? String(cfg.check_interval_minutes)}
-                  onChange={(text) => onNumberChange("check_interval_minutes", text)}
-                  onCommit={(raw) => onNumberCommit("check_interval_minutes", raw)}
-                />
-                <NumberSettingRow
-                  className={PANEL_ROW}
-                  id="ar-cooldown"
-                  spec={ROTATE_NUMBER_FIELDS.cooldown_minutes}
-                  description="分钟"
-                  value={numDraft.cooldown_minutes ?? String(cfg.cooldown_minutes)}
-                  onChange={(text) => onNumberChange("cooldown_minutes", text)}
-                  onCommit={(raw) => onNumberCommit("cooldown_minutes", raw)}
-                />
-                <NumberSettingRow
-                  className={PANEL_ROW}
-                  id="ar-gap"
-                  spec={ROTATE_NUMBER_FIELDS.min_gap_hours}
-                  description="小时"
-                  value={numDraft.min_gap_hours ?? String(cfg.min_gap_hours)}
-                  onChange={(text) => onNumberChange("min_gap_hours", text)}
-                  onCommit={(raw) => onNumberCommit("min_gap_hours", raw)}
-                />
-                <NumberSettingRow
-                  className={PANEL_ROW}
-                  id="ar-urgency"
-                  spec={ROTATE_NUMBER_FIELDS.min_urgency_hours}
-                  description="小时"
-                  value={numDraft.min_urgency_hours ?? String(cfg.min_urgency_hours)}
-                  onChange={(text) => onNumberChange("min_urgency_hours", text)}
-                  onCommit={(raw) => onNumberCommit("min_urgency_hours", raw)}
-                />
-                <NumberSettingRow
-                  className={cn(PANEL_ROW, "border-b-0")}
-                  id="ar-min"
-                  spec={ROTATE_NUMBER_FIELDS.min_remaining_credits}
-                  description="低于此值时不切换"
-                  value={numDraft.min_remaining_credits ?? String(cfg.min_remaining_credits)}
-                  onChange={(text) => onNumberChange("min_remaining_credits", text)}
-                  onCommit={(raw) => onNumberCommit("min_remaining_credits", raw)}
-                />
-                <p className="pt-1 text-[13px] leading-5 text-muted-foreground">
-                  切换时机：目标账号剩余到期时间少于「紧迫阈值」且比当前账号早超过「差异阈值」，且目标剩余积分不低于「最小剩余积分」。检测到有 CodeBuddy CLI 会话在运行时，本次轮换会跳过并在当日最多提示 5 次；重启 CLI 后新账号才会生效。
-                </p>
-              </div>
-            </AccordionSettingsRow>
-          </>
-        ) : (
-          <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">加载配置中…</p>
-        )}
-
-        <AccordionSettingsRow
-          value="logs"
-          label="轮换日志"
-          description="保留最近 200 条；本机明文保存，可能含账号昵称。"
-          divider={false}
-        >
-          <div className={INSET_PANEL}>
-            {logsError ? (
-              <p className="py-2 text-xs text-destructive">{logsError}</p>
-            ) : !logs ? (
-              <p className="py-2 text-xs text-muted-foreground">正在读取…</p>
-            ) : logs.length === 0 ? (
-              <p className="py-2 text-xs text-muted-foreground">暂无轮换记录</p>
-            ) : (
-              <div className="max-h-64 overflow-y-auto pr-1">
-                {logs.map((l, i) => {
-                  const tone = actionLabel(l.action);
-                  return (
-                    <div
-                      key={i}
-                      className="flex items-center justify-between border-b border-border/50 py-2 text-xs last:border-b-0"
-                    >
-                      <div className="min-w-0 flex-1 truncate">
-                        {l.action === "switched" && l.from && l.to && (
-                          <span className="font-medium">
-                            {l.from.name ?? l.from.id} → {l.to.name ?? l.to.id}
-                          </span>
-                        )}
-                        {l.reason && <span className="text-muted-foreground">（{l.reason}）</span>}
-                      </div>
-                      <div className="ml-2 flex shrink-0 items-center gap-2">
-                        <span
-                          className={
-                            tone.tone === "error"
-                              ? "text-destructive"
-                              : tone.tone === "success"
-                                ? "text-emerald-600"
-                                : "text-amber-600"
-                          }
-                        >
-                          {tone.text}
-                        </span>
-                        <span className="text-muted-foreground">{formatTime(l.ts)}</span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </AccordionSettingsRow>
-        </Accordion>
-      </CardContent>
-    </SettingsGroup>
-  );
-}
-
-/** 权限检测卡片：确认本 App 是否有权写入 WorkBuddy 认证文件（探针与展示路径同档位）。 */
-function PermissionCheckCard() {
-  const authFile = useAuthFile();
-  const variant = useAccountsStore((s) => s.variant);
-  const [checking, setChecking] = useState(false);
-  /** 只在失败时留在卡片内：错误文案与授权四步引导不该被几秒的 toast 吞掉。 */
-  const [error, setError] = useState<string | null>(null);
-
-  async function runCheck() {
-    setChecking(true);
-    setError(null);
-    try {
-      const res = await api.checkAuthPermission(variant);
-      if (res.ok) {
-        toast.success(res.message ?? "认证目录可写，权限正常");
-      } else {
-        setError(`${res.error}（${res.dir ?? ""}）`);
-      }
-    } catch (e) {
-      setError(api.asError(e));
-    } finally {
-      setChecking(false);
-    }
-  }
-
-  return (
-    <SettingsGroup
-      id="settings-permission"
-      title="权限检测"
-    >
-      <CardContent className="space-y-0 p-0">
-        <div className="break-all border-b border-border/60 bg-muted/25 px-4 py-3 font-mono text-[11px] leading-5 text-muted-foreground sm:px-5">
-          {authFile || "认证文件路径未获取"}
-        </div>
-        <div className="flex flex-wrap gap-2 border-b-0 border-border/60 px-4 py-3 sm:px-5">
-          <DemoAction><Button size="sm" onClick={runCheck} disabled={checking}>
-            {checking ? "检测中…" : "检测权限"}
-          </Button></DemoAction>
-          <DemoAction><Button
-            size="sm"
-            variant="outline"
-            onClick={() => void api.openPermissionSettings("all_files")}
-          >
-            打开完全磁盘访问
-          </Button></DemoAction>
-          <DemoAction><Button
-            size="sm"
-            variant="outline"
-            onClick={() => void api.openPermissionSettings("app_management")}
-          >
-            打开 App 管理
-          </Button></DemoAction>
-          <DemoAction><Button size="sm" variant="outline" onClick={() => void api.revealAppInFinder()}>
-            在 Finder 中显示
-          </Button></DemoAction>
-        </div>
-
-        {error && (
-          <Alert variant="destructive" className="!w-auto mx-4 my-4 sm:mx-5">
-            <AlertDescription>{error}</AlertDescription>
-          </Alert>
-        )}
-        {error && (
-          <div className="mx-4 mb-4 border-l-2 border-destructive/50 bg-muted/30 px-3 py-2.5 text-xs text-muted-foreground sm:mx-5">
-            <p className="mb-1 font-medium text-foreground">如何授权（拖拽方式）：</p>
-            <ol className="list-decimal space-y-1 pl-4">
-              <li>点上方「打开完全磁盘访问」</li>
-              <li>再点「在 Finder 中显示」打开 workbuddy-switch 所在位置</li>
-              <li>
-                把 <b>workbuddy-switch.app</b> 从 Finder <b>直接拖进</b>完全磁盘访问的列表区域
-                （即使没有提示框，拖入即生效），然后打开它的开关
-              </li>
-              <li>回到本页点「检测权限」，或直接重试切换</li>
-            </ol>
-          </div>
-        )}
-      </CardContent>
-    </SettingsGroup>
-  );
-}
-
-function useAuthFile(): string | undefined {
-  return useAccountsStore((s) => s.status?.authFile);
-}
-
 /** 自动更新：检查公开 GitHub Releases 源 + 安装签名更新。 */
 function UpdateCard() {
   const version = useAccountsStore((s) => s.status?.version);
@@ -1390,14 +943,14 @@ function UpdateCard() {
             <div className="font-medium">公开更新源</div>
             <div className="truncate text-xs text-muted-foreground">{GITHUB_REPOSITORY_URL}</div>
           </div>
-          <DemoAction><Button
+          <Button
             variant="ghost"
             size="icon"
             title="打开 GitHub Release"
             onClick={() => void openReleaseUrl(GITHUB_RELEASE_URL)}
           >
             <ExternalLink />
-          </Button></DemoAction>
+          </Button>
         </div>
 
         <SettingsFieldRow
@@ -1419,17 +972,17 @@ function UpdateCard() {
         </SettingsFieldRow>
 
         <div className="flex flex-wrap gap-2 border-b border-border/60 bg-muted/25 px-4 py-3 sm:px-5">
-          <DemoAction><Button size="sm" variant="outline" onClick={() => void saveProxy()} disabled={proxySaving}>
+          <Button size="sm" variant="outline" onClick={() => void saveProxy()} disabled={proxySaving}>
             {proxySaving ? <Loader2 className="animate-spin" /> : <Save />}
             保存代理
-          </Button></DemoAction>
+          </Button>
         </div>
 
         <div className="flex flex-wrap gap-2 border-b-0 border-border/60 px-4 py-3 sm:px-5">
-          <DemoAction><Button size="sm" variant="outline" onClick={check} disabled={checking}>
+          <Button size="sm" variant="outline" onClick={check} disabled={checking}>
             {checking ? <Loader2 className="animate-spin" /> : <RefreshCw />}
             检查更新
-          </Button></DemoAction>
+          </Button>
         </div>
 
         {info?.ok && (
@@ -1444,8 +997,7 @@ function UpdateCard() {
                 {info.releaseName && <span className="text-muted-foreground"> · {info.releaseName}</span>}
               </div>
               {info.hasUpdate && (
-                <DemoAction>
-                  {snapshot.phase === "readyToRestart" ? (
+                snapshot.phase === "readyToRestart" ? (
                     <Button size="sm" onClick={() => void restartNow()} disabled={restarting}>
                       {restarting ? <Loader2 className="animate-spin" /> : <RefreshCw />}
                       {restarting ? "正在重启…" : "重启以完成升级"}
@@ -1455,18 +1007,17 @@ function UpdateCard() {
                       <ArrowUpCircle />
                       立即升级
                     </Button>
-                  )}
-                </DemoAction>
+                  )
               )}
               {info.releaseUrl && (
-                <DemoAction><Button
+                <Button
                   variant="link"
                   size="sm"
                   className="h-auto p-0"
                   onClick={() => void openReleaseUrl(info.releaseUrl)}
                 >
                   打开 GitHub Release
-                </Button></DemoAction>
+                </Button>
               )}
             </AlertDescription>
           </Alert>
@@ -1730,8 +1281,7 @@ function ErrorLogCard() {
   const [path, setPath] = useState<string | null>(null);
   const [pathError, setPathError] = useState(false);
   const [revealing, setRevealing] = useState(false);
-  // 浏览器演示页没有 Tauri，`isWebui()` 也为真；截图仍要看到路径和按钮。
-  const showReveal = canPersistErrorLog() || api.isDemoMode();
+  const showReveal = canPersistErrorLog();
 
   useEffect(() => {
     let cancelled = false;
@@ -1769,7 +1319,7 @@ function ErrorLogCard() {
         ? path
         : pathError
           ? "未能读取错误日志路径"
-          : "浏览器模式下不会写入本机错误日志";
+          : "尚未生成错误日志";
 
   return (
     <SettingsGroup id="settings-error-log" title="错误日志">
@@ -1777,7 +1327,7 @@ function ErrorLogCard() {
         <div className="border-b border-border/50 px-4 py-3 text-xs leading-5 text-muted-foreground sm:px-5">
           {showReveal
             ? "界面崩溃与未捕获的错误会记录在这里（最多保留最近 200 条），反馈问题时可直接附上。"
-            : "浏览器模式下，界面错误只会在页面上提示，不会写入本机错误日志。"}
+            : "界面错误只会在页面上提示，不会写入本机错误日志。"}
         </div>
         <div
           className={cn(
@@ -1789,8 +1339,7 @@ function ErrorLogCard() {
         </div>
         {showReveal && (
           <div className="flex flex-wrap gap-2 px-4 py-3 sm:px-5">
-            <DemoAction>
-              <Button
+            <Button
                 size="sm"
                 variant="outline"
                 disabled={revealing || !path}
@@ -1798,7 +1347,6 @@ function ErrorLogCard() {
               >
                 {revealing ? <Loader2 className="animate-spin" /> : null}打开日志位置
               </Button>
-            </DemoAction>
           </div>
         )}
       </CardContent>
@@ -1873,8 +1421,7 @@ function AppearanceCard() {
  * 支持工具：控制各客户端入口是否在界面上出现。
  *
  * 关闭只隐藏入口（账号卡片按钮、页顶状态徽标）并跳过该端的状态轮询，
- * 不动账号库、不影响其它工具，重新打开即恢复。JetBrains 端默认关闭
- * （新增端先灰度），打开后才出现对应入口。
+ * 不动账号库、不影响其它工具，重新打开即恢复。
  */
 function SupportedToolsCard() {
   const enabled = useSupportedTools();
@@ -1882,11 +1429,7 @@ function SupportedToolsCard() {
   /** 行内产品图标：与账号页页顶徽标同一套档位规则（国际版用国际版字块）。 */
   const marks: Record<ToolId, (size: number) => ReactNode> = {
     workbuddy: (size) => (variant === "ai" ? <WorkBuddyAiMark size={size} /> : <WorkBuddyMark size={size} />),
-    codebuddyIde: (size) =>
-      variantUsesIntlCodebuddyIde(variant) ? <CodeBuddyAiIdeMark size={size} /> : <CodeBuddyCnIdeMark size={size} />,
-    codebuddyCli: (size) => <CodeBuddyMark size={size} />,
     vscodeExt: (size) => <VscodeExtMark size={size} />,
-    jetbrains: (size) => <JetbrainsMark size={size} />,
   };
 
   return (
@@ -1958,8 +1501,8 @@ function RateLimitCard() {
   }
 
   /**
-   * 「扫描 CodeBuddy IDE / 插件日志」独立开关：只关两个 IDE 与 VS Code 插件的日志来源
-   * （两者的限额都不会带来可用的 hook 事件，日志是唯一数据源），CLI / WorkBuddy 的 hook
+   * 「扫描 VS Code 插件日志」独立开关：只关 VS Code WorkBuddy Code 插件的日志来源
+   * （插件的限额不会带来可用的 hook 事件，日志是唯一数据源），WorkBuddy 的 hook
    * 通路不受影响。
    */
   async function onToggleIdeLogs(scanIdeLogs: boolean) {
@@ -1972,8 +1515,8 @@ function RateLimitCard() {
       setConfig(await api.saveRateLimitConfig({ ...config, scanIdeLogs }));
       toast.success(
         scanIdeLogs
-          ? "已开启 IDE / 插件日志扫描"
-          : "已关闭 IDE / 插件日志扫描：两个 CodeBuddy IDE 与 VS Code 插件的限额不再显示",
+          ? "已开启 VS Code 插件日志扫描"
+          : "已关闭 VS Code 插件日志扫描：VS Code WorkBuddy Code 插件的限额不再显示",
       );
     } catch (e) {
       setConfig(previous);
@@ -2002,7 +1545,7 @@ function RateLimitCard() {
     try {
       setStatus(await api.installRateLimitHook());
       toast.success("已接入限额监听", {
-        description: "CodeBuddy CLI / WorkBuddy 的 429 会实时上报（原配置已备份，可随时卸载还原）",
+        description: "WorkBuddy 的 429 会实时上报（原配置已备份，可随时卸载还原）",
       });
     } catch (e) {
       toast.error("接入 hook 失败", { description: api.asError(e) });
@@ -2030,14 +1573,14 @@ function RateLimitCard() {
 
   const existingTargets = status?.targets.filter((target) => target.exists) ?? [];
   const installedCount = existingTargets.filter((target) => target.installed).length;
-  // IDE 与插件的限额只有日志一条来源：扫描开关关闭时文案不能再说「仍按日志扫描」。
+  // 插件的限额只有日志一条来源：扫描开关关闭时文案不能再说「仍按日志扫描」。
   const ideNote =
     config?.scanIdeLogs === false
-      ? "CodeBuddy IDE / 插件的日志扫描已关闭"
-      : "CodeBuddy IDE / 插件无事件，仍按日志扫描";
+      ? "VS Code 插件的日志扫描已关闭"
+      : "VS Code 插件无事件，仍按日志扫描";
   const hookDescription = status
     ? existingTargets.length === 0
-      ? `未检测到 CodeBuddy CLI / WorkBuddy 客户端：没有可接入的配置（${ideNote}）`
+      ? `未检测到 WorkBuddy 客户端：没有可接入的配置（${ideNote}）`
       : status.installed
         ? `${installedCount} / ${existingTargets.length} 个已安装客户端已接入：429 当轮实时上报（秒级）；${ideNote}`
         : config?.hookOptOut
@@ -2064,8 +1607,8 @@ function RateLimitCard() {
         </SettingsFieldRow>
 
         <SettingsFieldRow
-          label="扫描 CodeBuddy IDE / 插件日志"
-          description="IDE 与 VS Code 插件的限额只有日志一条来源，关掉后不再显示；CodeBuddy CLI / WorkBuddy 的实时上报不受影响"
+          label="扫描 VS Code 插件日志"
+          description="VS Code WorkBuddy Code 插件的限额只有日志一条来源，关掉后不再显示；WorkBuddy 的实时上报不受影响"
           htmlFor="rl-ide-scan"
           operational
         >
@@ -2074,7 +1617,7 @@ function RateLimitCard() {
             checked={config?.scanIdeLogs ?? true}
             disabled={busy || !config}
             onCheckedChange={(v) => void onToggleIdeLogs(v)}
-            aria-label="扫描 CodeBuddy IDE 与插件日志"
+            aria-label="扫描 VS Code 插件日志"
           />
         </SettingsFieldRow>
 
@@ -2110,29 +1653,27 @@ function RateLimitCard() {
   );
 }
 
-/** 设置页：演示模式不渲染自动签到；Agent Companion 只在桌面正式版显示。 */
+/** 设置页。 */
 export default function SettingsPage() {
   return (
     <div className="mx-auto min-w-0 w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
       <header className="mb-10 sm:mb-12">
         <h1 className="text-2xl font-semibold tracking-tight">设置</h1>
         <p className="mt-2 text-sm leading-6 text-muted-foreground">
-          {api.isDemoMode() ? "限额监听、权限检测与自动更新配置。" : "自动签到、限额监听、权限检测与自动更新配置。"}
+          自动签到、限额监听与自动更新配置。
         </p>
       </header>
 
       <div className="min-w-0 space-y-12">
         <AppearanceCard />
         <SupportedToolsCard />
-        <PermissionCheckCard />
-        {api.isDemoMode() ? null : <AutoCheckinCard />}
-        <AutoRotateCard />
+        <AutoCheckinCard />
         <RateLimitCard />
-        {api.isDesktop() && !api.isDemoMode() ? <CompanionCard /> : null}
-        {api.isDesktop() || api.isDemoMode() ? <StartupCard /> : null}
+        <CompanionCard />
+        <StartupCard />
         <NotificationHistoryCard />
         <ErrorLogCard />
-        {api.isWebui() && !api.isDemoMode() ? null : <UpdateCard />}
+        <UpdateCard />
       </div>
     </div>
   );
