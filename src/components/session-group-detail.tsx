@@ -35,6 +35,9 @@ export interface GroupDetailPanelProps {
   onPrepareUnify: (member: SessionGroupMemberDetail) => void;
   onConfirmUnify: () => Promise<void>;
   onBatchSync: () => void;
+  onRepairBundles: () => Promise<void>;
+  onRepairUnifyTargets: () => void;
+  repairBusy: boolean;
   onAdd: () => Promise<void>;
   onUnlinkMember: (member: SessionGroupMemberDetail) => Promise<void>;
   addOpen: boolean;
@@ -131,6 +134,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
   }) ?? [];
   const changedTargets = props.unifyPlan?.targets.filter((target) => target.preview?.verdict !== "identical") ?? [];
   const overwrittenTargets = props.unifyPlan?.targets.filter((target) => target.preview?.availableModes.some((mode) => mode === "overwrite" || mode === "unifyOverwrite")) ?? [];
+  const unifyRepairTargets = props.unifyPlan?.targets.filter((target) => target.preview?.needsRepair) ?? [];
   const runningVariants = props.currentAccounts.flatMap((current) => current.running && current.variant ? [current.variant] : []);
   const restartVariants = runningVariants.filter((variant) => props.unifyPlan?.targets.some((target) => {
     if (target.preview?.verdict === "identical") return false;
@@ -283,6 +287,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
     </div>
     {detail && <Popover open={props.addOpen} onOpenChange={(open) => { if (!open) props.setAddOpen(false); }}>
       <footer data-detail-footer className="relationship-footer shrink-0 space-y-1.5 border-t border-border/70 bg-card px-4 py-2.5">
+        {detail.members.filter((member) => member.linkState === "active").length > 1 && <Button variant="ghost" size="sm" className="h-6 w-full text-[11px] text-muted-foreground" disabled={props.busy || props.repairBusy} onClick={() => void props.onRepairBundles()}>{props.repairBusy ? "检查并修复中…" : "检查并修复附属数据"}</Button>}
         {canBatch ? <>
           <DemoAction className="w-full"><Button size="sm" className="h-8 w-full bg-brand text-xs text-brand-foreground hover:bg-brand/90" disabled={props.busy} onClick={props.onBatchSync}><RefreshCw className={`size-3.5 ${props.busy ? "animate-spin" : ""}`} />同步到 {behind.length} 个落后账号</Button></DemoAction>
           <div className="flex items-center justify-between gap-2"><p className="min-w-0 truncate text-[11px] text-muted-foreground" title={`${batchSource.accountName} → ${behind.map((member) => member.accountName).join("、")}`}>{batchSource.accountName} → {behind.length} 个账号</p><PopoverTrigger asChild><Button variant="outline" size="sm" className="h-8 shrink-0 text-xs" disabled={detail.addTargets.length === 0} onClick={openAdd}><Plus className="size-3.5" />关联新账号</Button></PopoverTrigger></div>
@@ -324,6 +329,14 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
           <Info aria-hidden="true" />
           <AlertTitle className="text-xs leading-4">{restartNotice.title}</AlertTitle>
           <AlertDescription className="text-[11px] leading-4 text-amber-900/80 dark:text-amber-200/80">{restartNotice.description}</AlertDescription>
+        </Alert>}
+        {unifyRepairTargets.length > 0 && <Alert variant="warning" className="py-2.5 dark:text-amber-200">
+          <Info aria-hidden="true" />
+          <AlertTitle className="text-xs leading-4">{unifyRepairTargets.length} 个目标副本缺少工作区或附属数据</AlertTitle>
+          <AlertDescription className="space-y-1.5 text-[11px] leading-4 text-amber-900/80 dark:text-amber-200/80">
+            <p>{unifyRepairTargets.map((target) => target.accountName).join("、")} 的 tool-results、子代理记录、工作区快照或空间绑定不完整，可能导致会话无法显示或打开后内容缺失。</p>
+            <Button variant="outline" size="sm" className="h-7 text-xs" disabled={props.busy || props.repairBusy} onClick={props.onRepairUnifyTargets}>{props.repairBusy ? "修复中…" : "一键修复附属数据"}</Button>
+          </AlertDescription>
         </Alert>}
         {overwrittenTargets.length > 0 && <p className="text-sm text-destructive">其中 {overwrittenTargets.length} 个账号有独有内容；确认后，它们现有的会话内容会被完整替换。</p>}
         {blockedTargets.length > 0 && <div role="alert" className="space-y-1 rounded-lg bg-muted p-3 text-sm">

@@ -48,6 +48,7 @@ import type {
   VscodeExtSwitchResult,
   JetbrainsStatus,
   JetbrainsSwitchResult,
+  SessionGroupRepairReport,
   VscodeSessionList,
   VscodeSessionRef,
   WbVariant,
@@ -153,6 +154,7 @@ const ROUTES: Record<string, Route> = {
   list_session_groups: { method: "POST", path: "/api/session-groups/list" },
   get_session_group: { method: "POST", path: "/api/session-groups/detail" },
   preview_session_group_pair: { method: "POST", path: "/api/session-groups/preview" },
+  repair_session_group_pair: { method: "POST", path: "/api/session-groups/repair" },
   sync_session_group_pair: { method: "POST", path: "/api/session-groups/sync" },
   sync_session_group_unify: { method: "POST", path: "/api/session-groups/unify" },
   sync_session_group_safe_batch: { method: "POST", path: "/api/session-groups/sync-safe" },
@@ -656,6 +658,17 @@ export function previewSessionGroupPair(args: {
   variantScope?: WbVariant;
 }): Promise<SessionGroupPairPreview> {
   return call("preview_session_group_pair", args as unknown as Record<string, unknown>);
+}
+
+export function repairSessionGroupPair(args: {
+  client: SessionGroupClient;
+  groupId: string;
+  sourceMemberId: string;
+  targetMemberId: string;
+  variantScope?: WbVariant;
+}): Promise<SessionGroupRepairReport> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("repair_session_group_pair", args as unknown as Record<string, unknown>);
 }
 
 export function syncSessionGroupPair(args: {

@@ -260,6 +260,7 @@ pub fn run() {
             commands::list_session_groups,
             commands::get_session_group,
             commands::preview_session_group_pair,
+            commands::repair_session_group_pair,
             commands::sync_session_group_pair,
             commands::sync_session_group_unify,
             commands::sync_session_group_safe_batch,

@@ -40,7 +40,85 @@ use crate::modules::variant::WbVariant;
 /// 关联组主表格式版本；读到其它版本一律禁写（保留现场）。
 pub const LINK_STORE_VERSION: u32 = 1;
 /// 正文归一化规则版本；规则变化必须递增（design §3.1）。
-pub const NORMALIZATION_VERSION: u32 = 1;
+pub const NORMALIZATION_VERSION: u32 = 2;
+
+const SESSION_PATH_MARKER: &str = "__wb_switch_session_path__";
+
+fn is_unescaped_quote(bytes: &[u8], index: usize) -> bool {
+    if bytes.get(index).copied() != Some(b'"') {
+        return false;
+    }
+    let mut backslashes = 0usize;
+    let mut cursor = index;
+    while cursor > 0 && bytes[cursor - 1] == b'\\' {
+        backslashes += 1;
+        cursor -= 1;
+    }
+    backslashes.is_multiple_of(2)
+}
+
+/// 把正文里指向当前会话目录的绝对路径前缀归一化：
+/// `<任意数据根>/projects/<任意项目目录>/<own_session_id>` → `__wb_switch_session_path__`。
+///
+/// 跨档复制（国内版 `.workbuddy` ↔ 国际版 `.workbuddy-ai`）或项目目录名不同时，
+/// 只有该前缀变化；归一化后两侧内容才能继续判定 Identical / FastForward。
+fn canonicalize_session_dirs(line: &str, own_session_id: &str) -> String {
+    if own_session_id.is_empty() || !line.contains(own_session_id) {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    while let Some(offset) = line[cursor..].find(own_session_id) {
+        let occurrence = cursor + offset;
+        let end = occurrence + own_session_id.len();
+        // 只有被路径分隔符紧邻的 sessionId 才可能是路径组件（正文里也可能直接出现 id）。
+        let is_path_component = occurrence > 0
+            && matches!(bytes.get(occurrence - 1).copied(), Some(b'\\') | Some(b'/'));
+        if !is_path_component {
+            out.push_str(&line[cursor..end]);
+            cursor = end;
+            continue;
+        }
+        // 往前找最近的 `projects` 路径组件；它前面是本机数据根，后面是项目目录与会话 id。
+        let prefix = &line[..occurrence];
+        let mut search_end = prefix.len();
+        let mut path_start = None;
+        while let Some(found) = prefix[..search_end].rfind("projects") {
+            let before_ok =
+                found > 0 && matches!(bytes.get(found - 1).copied(), Some(b'\\') | Some(b'/'));
+            let after = found + "projects".len();
+            let after_ok = matches!(bytes.get(after).copied(), Some(b'\\') | Some(b'/'));
+            let segment = &prefix[after..occurrence];
+            let segment_ok =
+                !segment.contains('"') && !segment.contains('\n') && !segment.contains('\r');
+            if before_ok && after_ok && segment_ok {
+                // 回退到 JSON 字符串起点（未转义引号）或换行处，连同文本前缀一起归一化。
+                let mut start = if before_ok { found } else { 0 };
+                while start > 0 {
+                    start -= 1;
+                    if is_unescaped_quote(bytes, start) || matches!(bytes[start], b'\n' | b'\r') {
+                        start += 1;
+                        break;
+                    }
+                }
+                path_start = Some(start);
+                break;
+            }
+            search_end = found;
+        }
+        if let Some(start) = path_start {
+            out.push_str(&line[cursor..start]);
+            out.push_str(SESSION_PATH_MARKER);
+            cursor = end;
+        } else {
+            out.push_str(&line[cursor..end]);
+            cursor = end;
+        }
+    }
+    out.push_str(&line[cursor..]);
+    out
+}
 /// 配对基线记录格式版本。
 pub const BASELINE_VERSION: u32 = 1;
 /// 操作日志格式版本。
@@ -157,9 +235,12 @@ pub fn normalize_jsonl(text: &str, own_session_id: &str) -> Result<NormalizedCon
         }
         serde_json::from_str::<serde_json::Value>(line)
             .map_err(|_| format!("第 {} 行的格式无法识别，内容可能不完整", index + 1))?;
-        line_digests.push(line_digest_of(
-            &line.replace(own_session_id, SESSION_ID_MARKER),
-        ));
+        // 跨档复制时正文内嵌的会话目录绝对路径会改写（数据根/项目目录不同）；
+        // 归一化必须把两侧视为同一内容，否则国内版 ↔ 国际版的关联会话永远无法判定
+        // FastForward / Identical。
+        let canonical = canonicalize_session_dirs(line, own_session_id);
+        let masked = canonical.replace(own_session_id, SESSION_ID_MARKER);
+        line_digests.push(line_digest_of(&masked));
     }
     let total_digest = total_digest_of(&line_digests);
     Ok(NormalizedContent {
@@ -1885,7 +1966,7 @@ mod tests {
     fn digest_is_stable_for_fixed_content() {
         let normalized = normalize_jsonl("{\"a\":1}\n", "sess").unwrap();
         assert_eq!(normalized.record_count, 1);
-        assert_eq!(NORMALIZATION_VERSION, 1);
+        assert_eq!(NORMALIZATION_VERSION, 2);
         assert_eq!(
             normalized.line_digests[0],
             "37b3e6066c98ad57f90d4c840524b677383e4bc21f1e562e1426b753eb1e08f8"
@@ -3312,7 +3393,13 @@ mod tests {
         );
 
         save_baseline(&paths, "base-ab", &normalized).unwrap();
-        set_pair_base(&mut group, "m-uid-a-sess-1", "m-uid-b-sess-b", "base-ab", 1);
+        set_pair_base(
+            &mut group,
+            "m-uid-a-sess-1",
+            "m-uid-b-sess-b",
+            "base-ab",
+            NORMALIZATION_VERSION,
+        );
         let ready = load_pair_baseline(&paths, &group, "m-uid-b-sess-b", "m-uid-a-sess-1");
         assert_eq!(ready.ready().unwrap().record_count, normalized.record_count);
 
@@ -3332,7 +3419,13 @@ mod tests {
         }
 
         // 引用在但文件损坏 → 不可验证。
-        set_pair_base(&mut group, "m-uid-a-sess-1", "m-uid-b-sess-b", "base-ab", 1);
+        set_pair_base(
+            &mut group,
+            "m-uid-a-sess-1",
+            "m-uid-b-sess-b",
+            "base-ab",
+            NORMALIZATION_VERSION,
+        );
         std::fs::write(paths.baselines_dir().join("base-ab.json"), "not-json").unwrap();
         assert!(matches!(
             load_pair_baseline(&paths, &group, "m-uid-a-sess-1", "m-uid-b-sess-b"),
