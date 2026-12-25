@@ -324,9 +324,6 @@ pub fn list_account_sessions(account_id: String, client: Option<String>) -> Resu
         session_groups::SessionClient::Workbuddy => {
             Ok(session::list_sessions_for_account(&account))
         }
-        session_groups::SessionClient::CodebuddyIde => {
-            Err("当前客户端暂不支持列出账号会话".to_string())
-        }
     }
 }
 
