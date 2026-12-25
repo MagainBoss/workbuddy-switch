@@ -226,20 +226,11 @@ fn apply_snapshot_to_account(account: &mut Value, snapshot: &AuthCredentialSnaps
             account["refreshExpiresAt"] = json!(refresh_expires_at);
         }
         account["refreshedAt"] = json!(snapshot.refreshed_at.unwrap_or_else(now_ms));
-        // 明文一代重新成为唯一真源，客户端信封留档与旧刷新错误一并清掉。
+        // 明文一代重新成为唯一真源，客户端信封留档作废。
         if let Some(map) = account.as_object_mut() {
             map.remove("client_auth");
-            for key in [
-                "needs_relogin",
-                "needs_relogin_reason",
-                "refresh_failures",
-                "last_refresh_error",
-                "last_refresh_error_at",
-                "next_refresh_at",
-            ] {
-                map.remove(key);
-            }
         }
+        clear_refresh_failure_marks(account);
     } else {
         let client = json!({
             "accessToken": snapshot.access_token,
@@ -251,9 +242,28 @@ fn apply_snapshot_to_account(account: &mut Value, snapshot: &AuthCredentialSnaps
         if account.get("client_auth") == Some(&client) {
             return false;
         }
+        // 客户端换了一代（续期 / 重新登录）：之前的失效标记随之作废，对齐 Magpie
+        // 「重新登录 / 续期成功即撤掉失效标记」的口径，避免信封过期后旧标记复活。
         account["client_auth"] = client;
+        clear_refresh_failure_marks(account);
     }
     *account != before
+}
+
+/// 清除账号上的续期失败 / 需重新登录标记（凭据已换到更新一代时调用）。
+fn clear_refresh_failure_marks(account: &mut Value) {
+    if let Some(map) = account.as_object_mut() {
+        for key in [
+            "needs_relogin",
+            "needs_relogin_reason",
+            "refresh_failures",
+            "last_refresh_error",
+            "last_refresh_error_at",
+            "next_refresh_at",
+        ] {
+            map.remove(key);
+        }
+    }
 }
 
 /// 从指定认证文件捕获当前登录账号的最新凭据并写回账号库，返回更新后的账号记录。
@@ -492,40 +502,11 @@ pub fn build_auth_obj(acc: &Value) -> Value {
 
 /// 把账号写入官方认证文件（App 同款目录锁 + 原子写 + 写后校验）。
 ///
-/// 写入目标由 [`WbVariant::auth_file_write_targets`] 决定：5.13+ 已迁移时只写新位置；
-/// 只有旧位置有状态时只写旧位置；两处都没有时新旧两份都写。对照 server.py
-/// `write_account_to_auth_file`。
+/// 写入目标由 [`WbVariant::auth_file_write_targets`] 决定：新位置已有客户端状态
+/// （登录文件 / 退出标记 / `.migrated`）时只写新位置；只有旧位置有状态时只写旧位置；
+/// 两处都没有时新旧两份都写。对照 server.py `write_account_to_auth_file`。
 pub fn write_account_to_auth_file(acc: &Value, variant: WbVariant) -> Result<(), String> {
-    let result = write_account_to_auth_file_targets(acc, &variant.auth_file_write_targets());
-    if result.is_ok() {
-        cleanup_stray_modern_auth(variant);
-    }
-    result
-}
-
-/// 清理国际版新位置里没有迁移标记的残留登录文件。
-///
-/// AI 5.12.5 的客户端固定读旧位置；旧版本本工具误写到 `~/.workbuddy-ai/auth` 的
-/// 明文文件不仅客户端不读，还会在未来客户端升级 5.13 执行迁移时被当成「新位置已有
-/// 状态」而跳过从旧位置复制，留下过期一代。下次写入 / 切换时顺手清掉（仅限无
-/// `.migrated` 标记的 AI 档位；有标记说明已是客户端新布局，绝不删除）。
-fn cleanup_stray_modern_auth(variant: WbVariant) {
-    remove_stray_modern_auth_at(
-        variant,
-        &variant.auth_file_path_modern(),
-        &variant.auth_file_path_legacy(),
-    );
-}
-
-fn remove_stray_modern_auth_at(variant: WbVariant, modern: &Path, legacy: &Path) {
-    if variant != WbVariant::Ai || modern == legacy {
-        return;
-    }
-    if crate::modules::variant::auth_migrated_marker_path(modern).exists() {
-        return;
-    }
-    let _ = std::fs::remove_file(modern);
-    let _ = std::fs::remove_file(auth_logout_marker_path(modern));
+    write_account_to_auth_file_targets(acc, &variant.auth_file_write_targets())
 }
 
 /// 按给定目标集合写入（一次持锁写完所有目标；任一目标失败即返回错误，不报成功）。
@@ -574,7 +555,6 @@ pub fn write_account_to_auth_file_if_same_generation(
     for path in &targets {
         write_account_to_auth_file_locked(acc, path)?;
     }
-    cleanup_stray_modern_auth(variant);
     Ok(true)
 }
 
@@ -604,7 +584,6 @@ pub fn write_account_to_auth_file_for_switch(
     for path in &targets {
         write_account_to_auth_file_locked(&target, path)?;
     }
-    cleanup_stray_modern_auth(variant);
     Ok(target)
 }
 
@@ -1327,13 +1306,25 @@ mod tests {
             refresh_token: json!({"$wbEncrypted": 1, "envelope": "enc-rt"}),
             ..plain_newer.clone()
         };
-        let mut client_owned = json!({"uid": "u-1", "access_token": "plain-at"});
+        let mut client_owned = json!({
+            "uid": "u-1",
+            "access_token": "plain-at",
+            "needs_relogin": true,
+            "needs_relogin_reason": "refresh token 已被吊销",
+            "refresh_failures": 3,
+            "next_refresh_at": 9_999_999_999_999i64,
+        });
         assert!(apply_snapshot_to_account(&mut client_owned, &envelope));
         assert_eq!(
             client_owned["client_auth"]["accessToken"]["envelope"],
             "enc-at"
         );
         assert_eq!(client_owned["access_token"], "plain-at");
+        // 客户端换了一代 = 已重新登录 / 续期：之前的失效与退避标记必须一并清掉。
+        assert!(client_owned.get("needs_relogin").is_none());
+        assert!(client_owned.get("needs_relogin_reason").is_none());
+        assert!(client_owned.get("refresh_failures").is_none());
+        assert!(client_owned.get("next_refresh_at").is_none());
         assert!(!apply_snapshot_to_account(&mut client_owned, &envelope));
     }
 
@@ -1708,44 +1699,5 @@ mod tests {
             &enterprise_snapshot
         ));
         assert_eq!(enterprise["access_token"], "team-at");
-    }
-
-    /// AI 档位写入旧位置后清理新目录残留：无迁移标记才删；有标记或 CN 档位不动。
-    #[test]
-    fn stray_modern_ai_auth_file_is_removed_only_without_migration_marker() {
-        let root = std::env::temp_dir().join(format!(
-            "wb-switch-auth-cleanup-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let modern = root.join("modern").join("workbuddy-desktop-ai.info");
-        let legacy = root.join("legacy").join("workbuddy-desktop-ai.info");
-        std::fs::create_dir_all(modern.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        let modern_logout = auth_logout_marker_path(&modern);
-
-        // 无标记：AI 写旧位置时清理残留的现代文件与退出标记。
-        std::fs::write(&modern, b"{}").unwrap();
-        std::fs::write(&modern_logout, b"").unwrap();
-        remove_stray_modern_auth_at(WbVariant::Ai, &modern, &legacy);
-        assert!(!modern.exists());
-        assert!(!modern_logout.exists());
-
-        // 有迁移标记：说明客户端已是新布局，不删。
-        std::fs::write(&modern, b"{}").unwrap();
-        std::fs::write(
-            crate::modules::variant::auth_migrated_marker_path(&modern),
-            "{}",
-        )
-        .unwrap();
-        remove_stray_modern_auth_at(WbVariant::Ai, &modern, &legacy);
-        assert!(modern.exists(), "有 .migrated 标记的现代文件是客户端状态");
-
-        // CN 档位不执行 AI 残留清理。
-        std::fs::write(&modern, b"{}").unwrap();
-        let _ = std::fs::remove_file(crate::modules::variant::auth_migrated_marker_path(&modern));
-        remove_stray_modern_auth_at(WbVariant::Cn, &modern, &legacy);
-        assert!(modern.exists());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

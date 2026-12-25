@@ -27,12 +27,13 @@ const CN_CODEBUDDY_DOMAIN: &str = "www.codebuddy.cn";
 const AI_CODEBUDDY_DOMAIN: &str = "www.codebuddy.ai";
 
 /// 客户端版本与 UA 组成（对照 Magpie WorkBuddy 插件 `SITES` 的 `app` / `appName` /
-/// `electron` / `billingLanguage`，2026-12-21 插件 0.2.80）：
+/// `electron` / `billingLanguage`，插件 0.2.87）：
 /// - 国内版 WorkBuddy 5.13.2，产品标识 `WorkBuddy`，计费接口语言 `zh`；
-/// - 国际版 WorkBuddy AI 5.12.5，产品标识 `workbuddy-ai`，计费接口语言 `en`；
-/// - 两档位 Electron 均为 37.10.3（Chrome 138.0.7204.251）。
+/// - 国际版 WorkBuddy AI 本机已升级 5.13.4（插件 `SITES` 仍写 5.12.5，按本机实际版本），
+///   产品标识 `workbuddy-ai`，计费接口语言 `en`；
+/// - 两档位 Electron 均为 37.10.3（Chrome 138.0.7204.251，本机 5.13.4 日志实测）。
 const CN_CLIENT_APP_VERSION: &str = "5.13.2";
-const AI_CLIENT_APP_VERSION: &str = "5.12.5";
+const AI_CLIENT_APP_VERSION: &str = "5.13.4";
 const CN_APP_NAME: &str = "WorkBuddy";
 const AI_APP_NAME: &str = "workbuddy-ai";
 /// Electron `productName` 去掉空格后的名字（Chromium 写进 UA 的形态）。
@@ -279,11 +280,11 @@ impl WbVariant {
     /// 官方登录态文件路径（当前客户端实际在读的那一份）。
     ///
     /// WorkBuddy 5.13 起客户端把登录态从 `.../CodeBuddyExtension/Data/Public/auth`
-    /// 迁到 `<数据根>/auth`（CN 5.13.0 实证），在新目录留下 `.migrated` 标记，此后
-    /// **不再读旧位置**。国际版 5.12.5 的 daemon 仍通过 `FilePathService.sharedDataPath`
-    /// 读写 `CodeBuddyExtension/Data/Public/auth`，不会迁移到 `.workbuddy-ai/auth`；
-    /// 因此 AI 档位只有在出现 `.migrated` 标记后才切到新位置，散落在新目录的残留文件
-    ///（旧版本本工具误写、或其它工具生成）不能遮住旧位置的真实登录态。
+    /// 迁到 `<数据根>/auth`，在新目录留下 `.migrated` 标记，此后**不再读旧位置**。
+    /// 两档位同构（本机 CN 5.13.2 / AI 5.13.4 实测），按客户端
+    /// `resolveAuthFileForSyncRead` 的口径：新位置有登录文件 / 退出标记 / 迁移标记
+    /// 任一状态就用新位置，否则回落旧位置，让 5.12 及更早客户端继续可用；每次现查，
+    /// 升级客户端无需重启。
     pub fn auth_file_path(self) -> PathBuf {
         let modern = self.auth_file_path_modern();
         let legacy = self.auth_file_path_legacy();
@@ -307,11 +308,10 @@ impl WbVariant {
 
     /// 切换写回的目标文件集合（不含备份）。
     ///
-    /// - 客户端已留下 `.migrated` 标记 → 只写新位置；
-    /// - 国际版尚无迁移标记 → 只写旧位置（AI 5.12.5 的 daemon 固定读旧位置，
-    ///   写新位置会让用户看到「切换成功但账号未变」）；
-    /// - 国内版已迁到新位置 → 只写新位置；只有旧位置有登录态 → 只写旧位置；
-    /// - 国内版两处都没有（从未登录 / 全新安装）→ 新旧都写，客户端只会读它认的那一份。
+    /// 两档位统一（对齐客户端迁移逻辑）：
+    /// - 客户端已留下 `.migrated` 标记或新位置已有登录文件 / 退出标记 → 只写新位置；
+    /// - 只有旧位置有登录态 → 只写旧位置（5.12 兼容；5.13 客户端下次启动会把它迁移到新位置）；
+    /// - 两处都没有（从未登录 / 全新安装）→ 新旧都写，客户端只会读它认的那一份。
     pub fn auth_file_write_targets(self) -> Vec<PathBuf> {
         auth_file_write_targets_for_variant(
             self,
@@ -445,50 +445,38 @@ pub fn auth_path_is_modern(modern_path: &Path) -> bool {
         || auth_migrated_marker_path(modern_path).exists()
 }
 
-/// 解析当前生效的认证文件：按档位判定客户端是否已迁到新位置，否则回落旧位置。
+/// 解析当前生效的认证文件：客户端已使用新位置则用新位置，否则回落旧位置。
 ///
-/// 共同规则：`.migrated` 迁移标记存在 → 新位置（客户端已明确迁移，旧位置只剩陈迹）。
-/// 国内版 5.13+ 还会按新位置是否已有登录文件 / 退出标记切换；国际版 5.12.5 的
-/// daemon 固定使用旧位置，**不**因为新位置有残留 `.info` 就切换，避免切到客户端
-/// 根本不读的文件上。
+/// 两档位同构（客户端 `resolveAuthFileForSyncRead` 口径）：`.migrated` 迁移标记存在，
+/// 或新位置已有登录文件 / 退出标记 → 新位置；否则旧位置。
 pub fn resolve_active_auth_file_path_for(
-    variant: WbVariant,
+    _variant: WbVariant,
     modern_path: &Path,
     legacy_path: &Path,
 ) -> PathBuf {
-    if auth_path_is_modern_for(variant, modern_path) {
+    if auth_path_is_modern_for(_variant, modern_path) {
         modern_path.to_path_buf()
     } else {
         legacy_path.to_path_buf()
     }
 }
 
-/// 档位感知的「客户端正在使用新位置」判定。
-pub fn auth_path_is_modern_for(variant: WbVariant, modern_path: &Path) -> bool {
-    if auth_migrated_marker_path(modern_path).exists() {
-        return true;
-    }
-    match variant {
-        WbVariant::Cn => auth_path_is_modern(modern_path),
-        // 国际版 5.12.5 未启用 `<数据根>/auth` 迁移；新目录里的残留文件不算客户端状态。
-        WbVariant::Ai => false,
-    }
+/// 「客户端正在使用新位置」判定（两档位同构）。
+///
+/// 客户端 `resolveAuthFileForSyncRead` 只看新位置是否已有状态（`.info` / `.logged-out`）
+/// 或 `.migrated` 迁移标记，与档位无关；CN / AI 都按同一口径。
+pub fn auth_path_is_modern_for(_variant: WbVariant, modern_path: &Path) -> bool {
+    auth_path_is_modern(modern_path)
 }
 
 /// 切换写回的目标集合（口径见 [`WbVariant::auth_file_write_targets`]）。
+///
+/// 两档位统一；`_variant` 保留在签名里以兼容调用方与历史测试。
 pub fn auth_file_write_targets_for_variant(
-    variant: WbVariant,
+    _variant: WbVariant,
     modern_path: &Path,
     legacy_path: &Path,
 ) -> Vec<PathBuf> {
-    if auth_migrated_marker_path(modern_path).exists() {
-        return vec![modern_path.to_path_buf()];
-    }
-    if variant == WbVariant::Ai {
-        // 国际版 5.12.5 只读旧位置；不要凭空写现代位置（残留的现代文件反而会误导
-        // 旧版本本工具或其它工具判定生效路径）。
-        return vec![legacy_path.to_path_buf()];
-    }
     if auth_path_is_modern(modern_path) {
         vec![modern_path.to_path_buf()]
     } else if legacy_path.is_file() || auth_logout_marker_path(legacy_path).exists() {
@@ -725,10 +713,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 国际版 5.12.5 的 daemon 仍读写旧位置；新目录里的残留 `.info`（旧版本本工具误写）
-    /// 不得遮住旧位置的真实登录态，也不能把切换写回导向新位置。
+    /// 国际版 5.13.4（本机实测）与国内版同构：客户端只要新位置有 `.info` / `.logged-out`
+    /// 或 `.migrated` 就使用 `<数据根>/auth`，无需等待 `.migrated` 标记。
     #[test]
-    fn ai_ignores_stray_modern_file_without_migrated_marker() {
+    fn ai_uses_modern_layout_without_migrated_marker() {
         let root = std::env::temp_dir().join(format!(
             "wb-switch-variant-ai-auth-{}",
             uuid::Uuid::new_v4().simple()
@@ -740,22 +728,22 @@ mod tests {
         let modern = modern_dir.join("workbuddy-desktop-ai.info");
         let legacy = legacy_dir.join("workbuddy-desktop-ai.info");
 
-        // 旧位置真实存在 + 新位置残留文件，无 .migrated：读写都必须留在旧位置。
+        // 新位置已有客户端登录文件（无 .migrated）：读写都必须用新位置，不能删它。
         std::fs::write(&legacy, b"{\"account\":{\"uid\":\"ai-legacy\"}}").unwrap();
-        std::fs::write(&modern, b"{\"account\":{\"uid\":\"ai-stray\"}}").unwrap();
+        std::fs::write(&modern, b"{\"account\":{\"uid\":\"ai-modern\"}}").unwrap();
         assert_eq!(
             resolve_active_auth_file_path_for(WbVariant::Ai, &modern, &legacy),
-            legacy,
-            "AI 5.12.5 只读旧位置，残留的现代文件不能遮住它"
+            modern,
+            "AI 5.13.4 使用 <数据根>/auth，新位置有状态时读新位置"
         );
         assert_eq!(
             auth_file_write_targets_for_variant(WbVariant::Ai, &modern, &legacy),
-            vec![legacy.clone()],
-            "AI 切换只写旧位置，不能继续写客户端不读的现代文件"
+            vec![modern.clone()],
+            "客户端读新位置时切换只写新位置"
         );
 
-        // 旧位置不存在时，AI 仍以旧位置为读写目标（客户端固定读旧位置）。
-        std::fs::remove_file(&legacy).unwrap();
+        // 只有旧位置有登录文件：5.12 兼容，读写旧位置；5.13 客户端启动后会迁移到新位置。
+        std::fs::remove_file(&modern).unwrap();
         assert_eq!(
             resolve_active_auth_file_path_for(WbVariant::Ai, &modern, &legacy),
             legacy
@@ -765,7 +753,20 @@ mod tests {
             vec![legacy.clone()]
         );
 
-        // 未来国际版 5.13+ 留下迁移标记后，切到新位置并只写新位置。
+        // 新位置只有退出标记：客户端已在新布局上登出，仍认新位置。
+        std::fs::remove_file(&legacy).unwrap();
+        std::fs::write(auth_logout_marker_path(&modern), "logged-out").unwrap();
+        assert_eq!(
+            resolve_active_auth_file_path_for(WbVariant::Ai, &modern, &legacy),
+            modern
+        );
+        assert_eq!(
+            auth_file_write_targets_for_variant(WbVariant::Ai, &modern, &legacy),
+            vec![modern.clone()]
+        );
+
+        // 仅有 .migrated 标记同样切到新位置并只写新位置。
+        std::fs::remove_file(auth_logout_marker_path(&modern)).unwrap();
         std::fs::write(auth_migrated_marker_path(&modern), "{}").unwrap();
         assert_eq!(
             resolve_active_auth_file_path_for(WbVariant::Ai, &modern, &legacy),
@@ -837,11 +838,11 @@ mod tests {
     #[test]
     fn client_identity_and_user_agents_match_workbuddy_plugin() {
         assert_eq!(WbVariant::Cn.client_app_version(), "5.13.2");
-        assert_eq!(WbVariant::Ai.client_app_version(), "5.12.5");
+        assert_eq!(WbVariant::Ai.client_app_version(), "5.13.4");
         assert_eq!(WbVariant::Cn.client_app_name(), "WorkBuddy");
         assert_eq!(WbVariant::Ai.client_app_name(), "workbuddy-ai");
         assert_eq!(WbVariant::Cn.client_user_agent(), "WorkBuddy/5.13.2");
-        assert_eq!(WbVariant::Ai.client_user_agent(), "WorkBuddy/5.12.5");
+        assert_eq!(WbVariant::Ai.client_user_agent(), "WorkBuddy/5.13.4");
         assert_eq!(WbVariant::Cn.billing_language(), "zh");
         assert_eq!(WbVariant::Ai.billing_language(), "en");
 
@@ -856,7 +857,7 @@ mod tests {
         assert_eq!(
             WbVariant::Ai.checkin_user_agent(),
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-             (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 \
+             (KHTML, like Gecko) WorkBuddyAI/5.13.4 workbuddy-ai/5.13.4 \
              Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
         );
         assert!(WbVariant::Cn
@@ -864,7 +865,7 @@ mod tests {
             .contains("WorkBuddy/5.13.2 Chrome/"));
         assert!(WbVariant::Ai
             .checkin_user_agent()
-            .contains("WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/"));
+            .contains("WorkBuddyAI/5.13.4 workbuddy-ai/5.13.4 Chrome/"));
     }
 
     #[test]
