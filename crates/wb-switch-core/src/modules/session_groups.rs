@@ -2204,7 +2204,10 @@ mod tests {
         assert!(SessionClient::parse("CodeBuddy").is_err());
         assert!(SessionClient::Workbuddy
             .validate_scope(Some(WbVariant::Ai))
-            .is_err());
+            .is_ok());
+        assert!(SessionClient::VscodeExt
+            .validate_scope(Some(WbVariant::Cn))
+            .is_ok());
     }
 
     #[test]
