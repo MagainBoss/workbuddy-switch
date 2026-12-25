@@ -10,7 +10,6 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "macOSPrivateApi": true,
     "windows": [
       {
         "label": "main",
@@ -22,10 +21,6 @@
         "decorations": true,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
-        "trafficLightPosition": {
-          "x": 16,
-          "y": 30
-        },
         "visible": false
       }
     ],
@@ -41,10 +36,11 @@
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
-      "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": ["binaries/wb-agent-runtime"],
+    "externalBin": [
+      "binaries/wb-agent-runtime"
+    ],
     "windows": {
       "nsis": {
         "installerHooks": "installer-hooks.nsh"
@@ -56,8 +52,7 @@
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZGQ0NFRjM4NjE2QzRFMTQKUldRVVRteGhPTy9NYjYrOThtVkYwaHpZYnFSNTlXZWVtdVJDZHJSVnRkSGZZUW9DMUNGNnhtVjQK",
       "endpoints": [
         "https://github.com/MagainBoss/workbuddy-switch/releases/latest/download/latest.json",
-        "https://github.com/MagainBoss/workbuddy-switch/releases/latest/download/latest-{{target}}-{{arch}}.json",
-        "https://github.com/MagainBoss/workbuddy-switch/releases/latest/download/latest-macos-{{arch}}.json"
+        "https://github.com/MagainBoss/workbuddy-switch/releases/latest/download/latest-{{target}}-{{arch}}.json"
       ]
     }
   }

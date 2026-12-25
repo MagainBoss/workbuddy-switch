@@ -1,4 +1,4 @@
-//! Desktop tray: menu-bar icon, dock visibility, lightweight mode, and check-in.
+//! Desktop tray: tray icon, taskbar visibility, lightweight mode, and check-in.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -26,22 +26,17 @@ pub const SILENT_STARTUP_ARG: &str = "--hidden";
 static LIGHTWEIGHT_MODE: AtomicBool = AtomicBool::new(false);
 static CHECKIN_BUSY: AtomicBool = AtomicBool::new(false);
 static TOOLTIP_GENERATION: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "macos")]
-static DOCK_ICON_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
     let menu = build_tray_menu(app)?;
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(tray_icon())
-        // 模板图标（系统按明暗自适应着色）是 macOS 独有的语义；
-        // Windows/Linux 会忽略该标记并直接贴原始像素，用单色剪影会显示成纯白方块。
-        .icon_as_template(cfg!(target_os = "macos"))
+        .icon_as_template(false)
         .tooltip(DEFAULT_TOOLTIP)
         .menu(&menu)
-        // 左键弹菜单只保留在 macOS：菜单栏图标的惯例本就是左键展开菜单。
-        // Windows 的惯例相反——左键唤起主界面、右键出菜单，见 on_tray_icon_event。
-        .show_menu_on_left_click(cfg!(target_os = "macos"))
+        // Windows 的惯例：左键唤起主界面、右键出菜单，见 on_tray_icon_event。
+        .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button,
@@ -69,7 +64,6 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
         })
         .build(app)?;
 
-    #[cfg(windows)]
     watch_taskbar_theme(app.handle().clone());
 
     Ok(())
@@ -114,15 +108,6 @@ pub fn on_second_instance<R: Runtime>(app: &AppHandle<R>, args: Vec<String>) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || show_main_window(&handle));
 }
-
-/// macOS `RunEvent::Reopen`（点击 Dock / Finder 激活已运行应用）时显示主窗口。
-///
-/// 该事件在主线程派发，可直接走 `show_main_window`；窗口策略仍集中在 tray 模块。
-#[cfg(target_os = "macos")]
-pub(crate) fn show_main_window_on_reopen<R: Runtime>(app: &AppHandle<R>) {
-    show_main_window(app);
-}
-
 /// 在事件循环呈现应用前决定首次启动的主窗口可见性。
 ///
 /// `main` 窗口由 `tauri.conf.json` 配置创建为不可见，此处做出第一次
@@ -170,11 +155,10 @@ fn should_keep_tray_alive(code: Option<i32>) -> bool {
 /// - Linux：Tauri 不派发 `TrayIconEvent`（仅 Windows / macOS 支持），该分支不会触发，
 ///   托盘点击行为仍由 libappindicator 决定（左右键都会出菜单）。
 fn should_wake_main_window(button: MouseButton, button_state: MouseButtonState) -> bool {
-    !cfg!(target_os = "macos")
-        && matches!(
-            (button, button_state),
-            (MouseButton::Left, MouseButtonState::Up)
-        )
+    matches!(
+        (button, button_state),
+        (MouseButton::Left, MouseButtonState::Up)
+    )
 }
 
 fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
@@ -195,118 +179,11 @@ fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
     emit_main_window_visible(app, true);
 }
 
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows")),
-    allow(unused_variables)
-)]
 fn apply_dock_visible<R: Runtime>(app: &AppHandle<R>, visible: bool) {
-    #[cfg(target_os = "macos")]
-    {
-        use tauri::ActivationPolicy;
-        let policy = if visible {
-            ActivationPolicy::Regular
-        } else {
-            ActivationPolicy::Accessory
-        };
-        let _ = app.set_dock_visibility(visible);
-        let _ = app.set_activation_policy(policy);
-        if visible {
-            restore_macos_dock_icon(app);
-        } else {
-            DOCK_ICON_GENERATION.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-            let _ = window.set_skip_taskbar(!visible);
-        }
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.set_skip_taskbar(!visible);
     }
 }
-
-/// Re-apply the Dock icon after returning to Regular.
-///
-/// `TransformProcessType` rebuilds the Dock tile from the running executable.
-/// Packaged `.app` binaries have no icon of their own, and `tauri dev` is named
-/// `exec`, so both need an explicit restore. Tauri only sets
-/// `setApplicationIconImage` once on `RunEvent::Ready` (dev only).
-/// `TransformProcessType` is asynchronous, so we also re-apply after a short delay.
-///
-/// Do **not** feed the raw `icon.png` here: it is a full-bleed opaque square.
-/// `setApplicationIconImage` then bypasses the system squircle, which is why the
-/// Dock icon lost rounded corners and changed size after “打开主窗口”.
-#[cfg(target_os = "macos")]
-fn restore_macos_dock_icon<R: Runtime>(app: &AppHandle<R>) {
-    let generation = DOCK_ICON_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-    apply_macos_app_icon();
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if DOCK_ICON_GENERATION.load(Ordering::Acquire) != generation {
-            return;
-        }
-        let _ = app.run_on_main_thread(move || {
-            if DOCK_ICON_GENERATION.load(Ordering::Acquire) == generation {
-                apply_macos_app_icon();
-            }
-        });
-    });
-}
-
-#[cfg(target_os = "macos")]
-fn apply_macos_app_icon() {
-    use objc2::AllocAnyThread;
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
-
-    // SAFETY: tray / window events and run_on_main_thread all run on the AppKit main thread.
-    let mtm = unsafe { MainThreadMarker::new_unchecked() };
-    let app = NSApplication::sharedApplication(mtm);
-
-    if let Some(icon) = macos_bundle_dock_icon() {
-        unsafe { app.setApplicationIconImage(Some(&icon)) };
-        return;
-    }
-
-    // `tauri dev` has no `.app` bundle; keep the PNG fallback so Dock is not "exec".
-    const APP_ICON_PNG: &[u8] =
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/icons/icon.png"));
-    let data = NSData::with_bytes(APP_ICON_PNG);
-    let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) else {
-        return;
-    };
-    unsafe { app.setApplicationIconImage(Some(&icon)) };
-}
-
-/// Finder-composited app icon (system squircle already applied).
-#[cfg(target_os = "macos")]
-fn macos_bundle_dock_icon() -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
-    use objc2_app_kit::NSWorkspace;
-    use objc2_foundation::NSString;
-
-    let exe = std::env::current_exe().ok()?;
-    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    let bundle = app_bundle_path_from_exe(&exe)?;
-    let path = NSString::from_str(&bundle.to_string_lossy());
-    Some(NSWorkspace::sharedWorkspace().iconForFile(&path))
-}
-
-/// `Foo.app/Contents/MacOS/binary` → `Foo.app`.
-#[cfg(any(target_os = "macos", test))]
-fn app_bundle_path_from_exe(exe: &std::path::Path) -> Option<&std::path::Path> {
-    let macos_dir = exe.parent()?;
-    if macos_dir.file_name()?.to_str()? != "MacOS" {
-        return None;
-    }
-    let contents = macos_dir.parent()?;
-    if contents.file_name()?.to_str()? != "Contents" {
-        return None;
-    }
-    let bundle = contents.parent()?;
-    (bundle.extension()?.to_str()? == "app").then_some(bundle)
-}
-
 fn toggle_lightweight<R: Runtime>(app: &AppHandle<R>) {
     if LIGHTWEIGHT_MODE.load(Ordering::Acquire) {
         exit_lightweight(app);
@@ -386,10 +263,6 @@ impl<R: Runtime> Drop for CheckinBusyGuard<R> {
 }
 
 fn start_checkin_all<R: Runtime>(app: &AppHandle<R>) {
-    if crate::is_screenshot_demo() {
-        set_tray_tooltip(app, "README 截图演示模式");
-        return;
-    }
     if CHECKIN_BUSY
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -420,10 +293,6 @@ fn start_checkin_all<R: Runtime>(app: &AppHandle<R>) {
 ///
 /// 菜单回调和「一键签到」同在主线程，异步检查必须 spawn（见 `start_checkin_all`）。
 fn start_update_check<R: Runtime>(app: &AppHandle<R>) {
-    if crate::is_screenshot_demo() {
-        set_tray_tooltip(app, "README 截图演示模式");
-        return;
-    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let _ = crate::update_service::check(&app, None, true).await;
@@ -432,12 +301,8 @@ fn start_update_check<R: Runtime>(app: &AppHandle<R>) {
 
 /// 托盘「升级到 vX.Y.Z」/「更新失败，点击重试」：启动后台下载。
 ///
-/// 互斥与演示模式短路都在更新服务内（下载是长任务，托盘不持有它的生命周期）。
+/// 互斥在更新服务内（下载是长任务，托盘不持有它的生命周期）。
 fn start_update_download<R: Runtime>(app: &AppHandle<R>) {
-    if crate::is_screenshot_demo() {
-        set_tray_tooltip(app, "README 截图演示模式");
-        return;
-    }
     let _ = crate::update_service::start_download(app);
 }
 
@@ -445,10 +310,6 @@ fn start_update_download<R: Runtime>(app: &AppHandle<R>) {
 ///
 /// 安装会解压整包 / 替换应用（macOS 未授权时弹系统授权框），必须离开主线程执行。
 fn start_update_restart<R: Runtime>(app: &AppHandle<R>) {
-    if crate::is_screenshot_demo() {
-        set_tray_tooltip(app, "README 截图演示模式");
-        return;
-    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let _ = crate::update_service::restart(&app).await;
@@ -462,25 +323,6 @@ fn notify_checkin<R: Runtime>(app: &AppHandle<R>, body: &str) {
         .title("workbuddy-switch")
         .body(body)
         .show();
-}
-
-/// 投递 core 组装好的自动轮换推迟提示（`rotate::run_rotate_cycle` 返回体里的 `notify`）。
-///
-/// 走系统通知而不是托盘 tooltip：轮换是后台行为，用户此时多半没看着窗口。
-/// 标题与正文都取自 core（文案唯一构造点在 `rotate`），宿主不自造措辞；
-/// 无头 server 不投递，只保留日志与返回字段。
-pub fn notify_rotate_deferred<R: Runtime>(app: &AppHandle<R>, notify: &Value) {
-    let title = notify
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or("workbuddy-switch");
-    let Some(body) = notify.get("body").and_then(Value::as_str) else {
-        return;
-    };
-    if body.is_empty() {
-        return;
-    }
-    let _ = app.notification().builder().title(title).body(body).show();
 }
 
 /// 是否应弹签到完成通知。
@@ -653,8 +495,7 @@ fn build_tray_menu<R: Runtime, M: Manager<R>>(app: &M) -> tauri::Result<Menu<R>>
         LIGHTWEIGHT_MODE.load(Ordering::Acquire),
         None::<&str>,
     )?;
-    let companion_enabled =
-        !crate::is_screenshot_demo() && agent_studio_desktop::is_enabled(app.app_handle());
+    let companion_enabled = agent_studio_desktop::is_enabled(app.app_handle());
     let companion_toggle = MenuItem::with_id(
         app,
         "companion-toggle",
@@ -687,20 +528,7 @@ fn build_tray_menu<R: Runtime, M: Manager<R>>(app: &M) -> tauri::Result<Menu<R>>
         .build()
 }
 
-/// macOS 托盘图标：单色模板素材（系统按明暗主题自动着色）。
-///
-/// 注意：函数名 `tray_icon` 为跨平台统称；macOS 侧历史名为 `menu_bar_icon`。
-#[cfg(target_os = "macos")]
-fn tray_icon() -> tauri::image::Image<'static> {
-    const ICON: &[u8; 36 * 36 * 4] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/icons/tray-icon-template.rgba"
-    ));
-    tauri::image::Image::new(ICON, 36, 36)
-}
-
 /// Windows 托盘图标：按「Windows 模式」在黑白猫之间选择，读不到主题就用彩色素材兜底。
-#[cfg(windows)]
 fn tray_icon() -> tauri::image::Image<'static> {
     match tray_icon_variant(taskbar_uses_light_theme()) {
         TrayIconVariant::MonoBlack => mono_black_icon(),
@@ -709,17 +537,7 @@ fn tray_icon() -> tauri::image::Image<'static> {
     }
 }
 
-/// Linux 托盘图标：彩色应用图标。
-///
-/// Linux 没有模板图标语义，也无法可靠判断任务栏底色（面板主题与发行版相关），
-/// 只能用一份在深浅底色下都还看得清的彩色素材。
-#[cfg(all(not(target_os = "macos"), not(windows)))]
-fn tray_icon() -> tauri::image::Image<'static> {
-    color_icon()
-}
-
-/// 彩色应用图标（32×32，透明底）。Windows 读不到主题时的兜底，也是 Linux 的唯一素材。
-#[cfg(not(target_os = "macos"))]
+/// 彩色应用图标（32×32，透明底）。Windows 读不到主题时的兜底。
 fn color_icon() -> tauri::image::Image<'static> {
     const ICON: &[u8; 32 * 32 * 4] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -901,64 +719,18 @@ fn format_checkin_tooltip(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::taskbar_uses_light_theme;
     use super::{
         format_checkin_tooltip, is_silent_startup, should_activate_on_second_launch,
         should_keep_tray_alive, should_wake_main_window, tray_icon_variant, MouseButton,
         MouseButtonState, TrayIconVariant,
     };
-    // 两个符号各自只在一个平台分支的测试里用到，按平台导入才不会被 unused import 拦下。
-    #[cfg(windows)]
-    use super::taskbar_uses_light_theme;
-    #[cfg(not(windows))]
-    use super::tray_icon;
     use serde_json::json;
 
     #[test]
     fn runtime_exit_with_no_code_keeps_tray() {
         assert!(should_keep_tray_alive(None));
         assert!(!should_keep_tray_alive(Some(0)));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn tray_icon_has_transparency_and_antialiasing() {
-        let icon = tray_icon();
-        assert_eq!((icon.width(), icon.height()), (36, 36));
-        assert!(icon
-            .rgba()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|pixel| pixel[3] == 0));
-        assert!(icon
-            .rgba()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|pixel| (1..=254).contains(&pixel[3])));
-    }
-
-    /// Linux：托盘素材必须是**彩色透明底**，避免退化成白块 / 白底方图。
-    #[cfg(not(any(target_os = "macos", windows)))]
-    #[test]
-    fn tray_icon_is_colored_on_transparent_background() {
-        let icon = tray_icon();
-        assert_eq!((icon.width(), icon.height()), (32, 32));
-        let px: Vec<&[u8]> = icon.rgba().chunks_exact(4).collect();
-        assert!(px.iter().any(|p| p[3] == 255), "应存在不透明像素");
-        assert!(
-            px.iter().any(|p| p[3] == 0),
-            "背景必须透明：满幅不透明方图会在深色任务栏上显示为白底方块"
-        );
-        let colored = px.iter().filter(|p| p[3] > 200).any(|p| {
-            (p[0] as i32 - p[1] as i32).abs() > 12
-                || (p[1] as i32 - p[2] as i32).abs() > 12
-                || (p[0] as i32 - p[2] as i32).abs() > 12
-        });
-        assert!(
-            colored,
-            "托盘图标必须是彩色的（Windows 不支持模板图标语义）"
-        );
     }
 
     /// 单色素材本身的性质：透明底、单一墨色，且黑猫确实比白猫暗。
@@ -1040,14 +812,12 @@ mod tests {
     }
 
     /// 左键「抬起」才唤窗；右键、按下都不唤窗。
-    ///
-    /// macOS 例外：左键要留给菜单，唤窗判定必须为 false。
     #[test]
-    fn tray_left_click_release_wakes_main_window_only_off_macos() {
-        assert_eq!(
-            should_wake_main_window(MouseButton::Left, MouseButtonState::Up),
-            !cfg!(target_os = "macos")
-        );
+    fn tray_left_click_release_wakes_main_window() {
+        assert!(should_wake_main_window(
+            MouseButton::Left,
+            MouseButtonState::Up
+        ));
         assert!(!should_wake_main_window(
             MouseButton::Left,
             MouseButtonState::Down
@@ -1182,30 +952,6 @@ mod tests {
         assert!(!checkin_succeeded(&json!({
             "accounts": [{"result": "inactive"}, {"result": "error"}]
         })));
-    }
-
-    #[test]
-    fn app_bundle_path_from_packaged_exe() {
-        use std::path::Path;
-        let exe = Path::new("/Applications/workbuddy-switch.app/Contents/MacOS/wb-switch-rust");
-        assert_eq!(
-            super::app_bundle_path_from_exe(exe),
-            Some(Path::new("/Applications/workbuddy-switch.app"))
-        );
-    }
-
-    #[test]
-    fn app_bundle_path_none_outside_app_bundle() {
-        use std::path::Path;
-        assert!(super::app_bundle_path_from_exe(Path::new("/tmp/exec")).is_none());
-        assert!(
-            super::app_bundle_path_from_exe(Path::new("/Users/x/target/debug/wb-switch-rust"))
-                .is_none()
-        );
-        assert!(super::app_bundle_path_from_exe(Path::new(
-            "/Applications/workbuddy-switch.app/Contents/Resources/icon.icns"
-        ))
-        .is_none());
     }
 
     #[test]

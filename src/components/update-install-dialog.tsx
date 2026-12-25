@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { Download, ExternalLink, Loader2, RefreshCw } from "lucide-react";
 
-import { DemoAction } from "@/components/demo-action";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -173,12 +172,10 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
               <Button variant="outline" onClick={() => onOpenChange(false)}>
                 关闭
               </Button>
-              <DemoAction>
-                <Button onClick={() => void startDownload()}>
+              <Button onClick={() => void startDownload()}>
                   <Download />
                   下载更新包
                 </Button>
-              </DemoAction>
             </>
           )}
           {phase === "readyToRestart" && (
@@ -186,12 +183,10 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
               <Button variant="outline" onClick={() => onOpenChange(false)} disabled={restarting}>
                 立即关闭
               </Button>
-              <DemoAction>
-                <Button onClick={() => void restartApp()} disabled={restarting}>
+              <Button onClick={() => void restartApp()} disabled={restarting}>
                   {restarting ? <Loader2 className="animate-spin" /> : <RefreshCw />}
                   {restarting ? "正在重启…" : "重启以完成升级"}
                 </Button>
-              </DemoAction>
             </>
           )}
           {phase === "error" && (
@@ -200,12 +195,10 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
                 <ExternalLink />
                 打开 GitHub Release
               </Button>
-              <DemoAction>
-                <Button onClick={() => void retry()}>
+              <Button onClick={() => void retry()}>
                   <RefreshCw />
                   重试
                 </Button>
-              </DemoAction>
             </>
           )}
           {(phase === "idle" || phase === "upToDate") && (

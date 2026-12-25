@@ -1,7 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ArrowRight, Check, ChevronDown, ChevronLeft, Copy, Ellipsis, FileText, Folder, Info, Link2, Loader2, Plus, RefreshCw, TriangleAlert, Unlink, X } from "lucide-react";
-import { DemoAction } from "@/components/demo-action";
-import { CodeBuddyAiIdeMark, CodeBuddyCnIdeMark, VscodeExtAiMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
+import { VscodeExtAiMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -46,7 +45,7 @@ export interface GroupDetailPanelProps {
 }
 
 const clientNames: Record<SessionGroupClient, string> = {
-  workbuddy: "WorkBuddy", codebuddyIde: "CodeBuddy IDE", vscodeExt: "CodeBuddy 插件",
+  workbuddy: "WorkBuddy", vscodeExt: "WorkBuddy Code 插件",
 };
 
 type GraphLine = { path: string; tone: "default" | "common" | `branch-${number}`; points: { x: number; y: number }[] };
@@ -289,7 +288,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
       <footer data-detail-footer className="relationship-footer shrink-0 space-y-1.5 border-t border-border/70 bg-card px-4 py-2.5">
         {detail.members.filter((member) => member.linkState === "active").length > 1 && <Button variant="ghost" size="sm" className="h-6 w-full text-[11px] text-muted-foreground" disabled={props.busy || props.repairBusy} onClick={() => void props.onRepairBundles()}>{props.repairBusy ? "检查并修复中…" : "检查并修复附属数据"}</Button>}
         {canBatch ? <>
-          <DemoAction className="w-full"><Button size="sm" className="h-8 w-full bg-brand text-xs text-brand-foreground hover:bg-brand/90" disabled={props.busy} onClick={props.onBatchSync}><RefreshCw className={`size-3.5 ${props.busy ? "animate-spin" : ""}`} />同步到 {behind.length} 个落后账号</Button></DemoAction>
+          <Button size="sm" className="h-8 w-full bg-brand text-xs text-brand-foreground hover:bg-brand/90" disabled={props.busy} onClick={props.onBatchSync}><RefreshCw className={`size-3.5 ${props.busy ? "animate-spin" : ""}`} />同步到 {behind.length} 个落后账号</Button>
           <div className="flex items-center justify-between gap-2"><p className="min-w-0 truncate text-[11px] text-muted-foreground" title={`${batchSource.accountName} → ${behind.map((member) => member.accountName).join("、")}`}>{batchSource.accountName} → {behind.length} 个账号</p><PopoverTrigger asChild><Button variant="outline" size="sm" className="h-8 shrink-0 text-xs" disabled={detail.addTargets.length === 0} onClick={openAdd}><Plus className="size-3.5" />关联新账号</Button></PopoverTrigger></div>
         </> : conflict ? <>
           <p className="text-center text-xs text-muted-foreground">在上方选择一个副本，统一其他账号</p>
@@ -308,7 +307,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
           <SelectContent>{detail.addTargets.map((account) => <SelectItem key={account.id} value={account.id} className="text-xs">{displayName(account)} · {variantLabel(accountVariant(account))}</SelectItem>)}</SelectContent>
         </Select></div>
         {detail.addTargets.length === 0 && <p className="text-[11px] text-muted-foreground">没有可添加的兼容账号。</p>}
-        <DemoAction className="w-full"><Button size="sm" className="h-8 w-full text-xs" disabled={props.busy || !selectedSource || !props.addTargetId} onClick={() => void completeAdd()}><Copy className="size-3.5" />{props.busy ? "处理中…" : "复制并关联"}</Button></DemoAction>
+        <Button size="sm" className="h-8 w-full text-xs" disabled={props.busy || !selectedSource || !props.addTargetId} onClick={() => void completeAdd()}><Copy className="size-3.5" />{props.busy ? "处理中…" : "复制并关联"}</Button>
         <PopoverArrow />
       </PopoverContent>
     </Popover>}
@@ -346,7 +345,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
         {blockedTargets.length === 0 && <p className="text-xs text-muted-foreground">将更新 {changedTargets.length} 个账号。执行前会重新校验各副本内容；若内容已变化，操作会停止并报告结果。</p>}
         <AlertDialogFooter>
           <AlertDialogCancel disabled={props.busy}>取消</AlertDialogCancel>
-          {blockedTargets.length === 0 && <DemoAction><Button variant={overwrittenTargets.length > 0 ? "destructive" : "default"} disabled={props.busy} onClick={() => void props.onConfirmUnify()}>{props.busy ? "处理中…" : restartNotice?.willRestart ? "确认同步并重启" : "确认统一"}</Button></DemoAction>}
+          {blockedTargets.length === 0 && <Button variant={overwrittenTargets.length > 0 ? "destructive" : "default"} disabled={props.busy} onClick={() => void props.onConfirmUnify()}>{props.busy ? "处理中…" : restartNotice?.willRestart ? "确认同步并重启" : "确认统一"}</Button>}
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
@@ -360,7 +359,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={unlinkBusy}>取消</AlertDialogCancel>
-          <DemoAction><Button variant="destructive" disabled={unlinkBusy || props.busy} onClick={() => void completeUnlink()}>{unlinkBusy ? "处理中…" : "确认取消关联"}</Button></DemoAction>
+          <Button variant="destructive" disabled={unlinkBusy || props.busy} onClick={() => void completeUnlink()}>{unlinkBusy ? "处理中…" : "确认取消关联"}</Button>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
@@ -381,9 +380,7 @@ function MemberVariantMark({ client, variant, isCurrent }: { client: SessionGrou
   const intl = variantIsIntl(variant);
   const mark = client === "workbuddy"
     ? (intl ? <WorkBuddyAiMark size={18} /> : <WorkBuddyMark size={18} />)
-    : client === "codebuddyIde"
-      ? (intl ? <CodeBuddyAiIdeMark size={18} /> : <CodeBuddyCnIdeMark size={18} />)
-      : (intl ? <VscodeExtAiMark size={18} /> : <VscodeExtMark size={18} />);
+    : (intl ? <VscodeExtAiMark size={18} /> : <VscodeExtMark size={18} />);
   const label = `${clientNames[client]} · ${variantLabel(variant)}${isCurrent ? " · 当前账号" : ""}`;
   return <span className={`inline-flex shrink-0 rounded-[26%] ${isCurrent ? "ring-2 ring-brand ring-offset-1 ring-offset-card" : ""}`} title={label} aria-label={label} role="img">{mark}</span>;
 }

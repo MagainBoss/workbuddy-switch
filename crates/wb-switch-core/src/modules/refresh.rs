@@ -602,15 +602,6 @@ pub async fn refresh_account_token_with_outcome(account: Value) -> (Value, Refre
     clear_refresh_marks(&mut current);
     let _ = upsert_account(&current);
     write_back_to_auth_file(&current, previous_access_token.as_ref());
-    // Windows 不执行 apiKeyHelper；当前 CLI 账号刷新后同步 settings env。
-    // 同步失败不阻断 WorkBuddy 保活；状态接口会根据 settings 与账号库是否
-    // 一致显示“待同步”，避免把认证配置错误混入账号数据。
-    if cfg!(windows) {
-        let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(
-            &current,
-            previous_access_token.as_ref().and_then(|v| v.as_str()),
-        );
-    }
     (current, RefreshOutcome::Refreshed)
 }
 

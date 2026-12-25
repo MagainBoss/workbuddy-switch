@@ -22,11 +22,6 @@ export function variantAppName(variant: WbVariant): string {
   return variant === "ai" ? "WorkBuddy 国际版" : "WorkBuddy";
 }
 
-/** CodeBuddy IDE 的档位展示名（账号页档位标记 tooltip 用），与 WorkBuddy 命名保持一致。 */
-export function variantCodebuddyIdeName(variant: WbVariant): string {
-  return variant === "ai" ? "CodeBuddy IDE 国际版" : "CodeBuddy IDE";
-}
-
 /**
  * 档位对应的客户端下载域名（空状态提示用）。
  *
@@ -50,11 +45,6 @@ export function variantSupportsTravel(variant: WbVariant): boolean {
 /** 两档位均支持自动签到（国际版 WorkBuddy AI 自 5.12.5 / 2026-12-15 起开放）。 */
 export function variantSupportsCheckin(_variant: WbVariant): boolean {
   return true;
-}
-
-/** 国际版 Tab 切 CodeBuddy.app；国内版 Tab 仍切 CodeBuddy CN。 */
-export function variantUsesIntlCodebuddyIde(variant: WbVariant): boolean {
-  return variant === "ai";
 }
 
 /** 是否为国际版（档位标记选国际版图标 + INTL 角标时用）。 */

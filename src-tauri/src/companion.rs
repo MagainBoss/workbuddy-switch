@@ -41,7 +41,7 @@ pub fn enabled(app: &AppHandle) -> bool {
     }
     #[cfg(desktop)]
     {
-        !crate::is_screenshot_demo() && agent_studio_desktop::is_enabled(app)
+        agent_studio_desktop::is_enabled(app)
     }
 }
 
@@ -59,9 +59,6 @@ pub async fn set_companion_enabled(app: AppHandle, enabled: bool) -> Result<bool
     }
     #[cfg(desktop)]
     {
-        if crate::is_screenshot_demo() {
-            return Err("演示模式不启用悬浮窗".into());
-        }
         let host = app.clone();
         let confirmed = tauri::async_runtime::spawn_blocking(move || {
             agent_studio_desktop::set_enabled(&host, enabled)

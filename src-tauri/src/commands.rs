@@ -1,4 +1,4 @@
-//! Tauri commands：前端调用的薄包装，对应 Python 版 HTTP API。
+//! Tauri commands：前端调用的 Rust 后端薄包装。
 //!
 //! 阶段 1 覆盖：get_status / get_accounts / delete_account / oauth_start /
 //! oauth_status / import_local。
@@ -8,11 +8,10 @@ use serde_json::{json, Value};
 
 use tauri::Emitter;
 use wb_switch_core::modules::{
-    account, auth_file, checkin, codebuddy_cli, codebuddy_cn_ide, codebuddy_ide,
-    codebuddy_ide_session, codebuddy_ide_session_sync, credit_usage, credits, error_log,
-    export_import, jetbrains, limits, notifications, oauth, process, rate_limit_events,
-    rate_limit_hook, refresh, rotate, session, session_groups, switch, token_stats, travel, update,
-    variant::WbVariant, vscode_ext, vscode_session, vscode_session_sync,
+    account, auth_file, checkin, credit_usage, credits, error_log, export_import, limits,
+    notifications, oauth, process, rate_limit_events, rate_limit_hook, refresh, session,
+    session_groups, switch, token_stats, travel, update, variant::WbVariant, vscode_ext,
+    vscode_session, vscode_session_sync,
 };
 
 #[derive(Serialize)]
@@ -75,147 +74,7 @@ pub fn get_accounts() -> Value {
     json!({ "accounts": metas })
 }
 
-/// GET /api/codebuddy-cli/status —— CodeBuddy CLI helper 轮换状态（不含 token）。
-///
-/// async + spawn_blocking：状态检测可能执行 ps / helper 定位等子进程，
-/// 避免在账号页挂载刷新时阻塞主线程造成页面卡顿。
-#[tauri::command]
-pub async fn get_codebuddy_cli_status() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(codebuddy_cli::status)
-        .await
-        .map_err(|error| format!("查询 CodeBuddy CLI 状态失败: {error}"))
-}
-
-/// POST /api/codebuddy-cli/install-helper —— 显式安装/升级 CLI helper。
-#[tauri::command]
-pub async fn install_codebuddy_cli_helper(app: tauri::AppHandle) -> Result<Value, String> {
-    let result = tauri::async_runtime::spawn_blocking(codebuddy_cli::install_helper)
-        .await
-        .map_err(|e| e.to_string())??;
-    // 写入 settings.json 与随后的状态重算之间存在短暂窗口，让前端立即重读，
-    // 避免把「刚写完、正在校验」误显示为脱节。
-    crate::notify_codebuddy_cli_updated(&app);
-    Ok(result)
-}
-
-/// POST /api/codebuddy-cli/switch —— 只切换 CodeBuddy CLI，不重启 WorkBuddy。
-///
-/// 任何切换都会**先关闭正在运行的 CodeBuddy CLI 再写状态**：key 是进程级快照，
-/// 不关进程就会出现"新默认账号 + 旧进程仍持旧 key"的窗口。当前 CLI 会话因此会中断。
-///
-/// `close_running_cli` 入参**已废弃**（保留接受但忽略），仅为不破坏既有调用方。
-///
-/// async + spawn_blocking：切换会用登录 shell 定位 node 并执行 apiKeyHelper
-/// 校验账号（子进程无超时），同步 command 会阻塞主线程造成 UI 卡顿。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn switch_codebuddy_cli_account(
-    app: tauri::AppHandle,
-    account_id: String,
-    close_running_cli: Option<bool>,
-) -> Result<Value, String> {
-    if account_id.trim().is_empty() {
-        return Err("缺少 accountId".to_string());
-    }
-    let _ = close_running_cli;
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        codebuddy_cli::switch_active_account(&account_id)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    crate::notify_codebuddy_cli_updated(&app);
-    Ok(result)
-}
-
-/// GET /api/codebuddy-cn-ide/status —— CodeBuddy IDE 安装/运行/当前账号。
-///
-/// async + spawn_blocking：状态检测会跑 ps / mdfind 等子进程（mdfind 可能
-/// 耗时数秒），账号页每次挂载都会刷新，若在主线程执行会造成页面卡顿。
-#[tauri::command]
-pub async fn get_codebuddy_cn_ide_status() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(codebuddy_cn_ide::status)
-        .await
-        .map_err(|error| format!("查询 CodeBuddy IDE 状态失败: {error}"))
-}
-
-/// POST /api/codebuddy-cn-ide/switch —— 注入凭证并可选重启 CodeBuddy CN IDE。
-///
-/// `copySessions` 非空时，切换前先把勾选的会话复制到目标账号（默认沿用会话 id，
-/// 目标已有同 id 时才重随机）并登记关联；`syncSelections` 非空时，再把关联会话的
-/// 新增内容同步过去（只同步不复制同样可用）。两者都为空时行为与纯切换逐字一致。
-///
-/// async + spawn_blocking：切换会关闭并重启 CodeBuddy CN，可能阻塞数十秒，
-/// 与 WorkBuddy 切换同理，若在同步 command（主线程）执行会卡死整个 UI。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn switch_codebuddy_cn_ide_account(
-    account_id: String,
-    restart: Option<bool>,
-    copy_sessions: Option<Vec<vscode_session::CopyItem>>,
-    sync_selections: Option<Value>,
-) -> Result<Value, String> {
-    if account_id.trim().is_empty() {
-        return Err("缺少 accountId".to_string());
-    }
-    let restart = restart.unwrap_or(true);
-    let items = copy_sessions.unwrap_or_default();
-    // 入参形状由 core 校验（缺 groupId / previewToken / mode 一律拒绝）；这里只做透传。
-    let sync_selections = session::parse_sync_selections(sync_selections.as_ref())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        if items.is_empty() && sync_selections.is_empty() {
-            codebuddy_cn_ide::switch_account(&account_id, restart)
-        } else {
-            codebuddy_ide_session::switch_codebuddy_cn_ide_with_copy(
-                &account_id,
-                restart,
-                &items,
-                &sync_selections,
-            )
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// GET /api/codebuddy-cn-ide/sessions —— 列出当前 IDE 账号可复制的会话。
-///
-/// async + spawn_blocking：会扫描 IDE 会话目录（可能较大）并读取本机登录 secret，
-/// 避免阻塞主线程。未登录/未安装时返回空列表而非报错（供前端渲染空态）。
-#[tauri::command]
-pub async fn list_codebuddy_ide_sessions() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(codebuddy_ide_session::list_current_codebuddy_ide_sessions)
-        .await
-        .map_err(|error| format!("列出 CodeBuddy IDE 会话失败: {error}"))
-}
-
-/// POST /api/codebuddy-cn-ide/session-links —— 预览「当前 IDE 账号 → 目标账号」可同步的关联会话。
-///
-/// 只读：每组的 `defaultChecked` 与 `availableModes` 是前端勾选权限的唯一来源。
-/// async + spawn_blocking：会扫描会话目录并读取正文，避免阻塞 UI。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn codebuddy_ide_session_links_preview(
-    target_account_id: String,
-) -> Result<Value, String> {
-    if target_account_id.trim().is_empty() {
-        return Err("缺少 targetAccountId".to_string());
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        let target = account::find_account(&target_account_id).ok_or("目标账号不存在")?;
-        codebuddy_ide_session_sync::links_preview(&target)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// POST /api/codebuddy-cn-ide/detect —— 读取本机 CN IDE 当前登录并尝试匹配账号库。
-///
-/// async + spawn_blocking：会通过 Keychain/secret 读取子进程，避免阻塞主线程。
-#[tauri::command]
-pub async fn detect_codebuddy_cn_ide_account() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(codebuddy_cn_ide::detect_current_account)
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-/// GET /api/vscode-ext/status —— VS Code CodeBuddy 扩展安装/运行/当前账号。
+/// GET /api/vscode-ext/status —— VS Code WorkBuddy Code 扩展安装/运行/当前账号。
 ///
 /// async + spawn_blocking：状态检测会跑 tasklist/ps 等子进程，账号页每次挂载都会
 /// 刷新，若在主线程执行会造成页面卡顿。
@@ -223,7 +82,7 @@ pub async fn detect_codebuddy_cn_ide_account() -> Result<Value, String> {
 pub async fn get_vscode_ext_status() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(vscode_ext::status)
         .await
-        .map_err(|error| format!("查询 VS Code CodeBuddy 插件状态失败: {error}"))
+        .map_err(|error| format!("查询 VS Code WorkBuddy Code 插件状态失败: {error}"))
 }
 
 /// GET /api/vscode-ext/sessions —— 列出当前 VS Code 扩展账号可复制的会话。
@@ -237,10 +96,10 @@ pub async fn list_vscode_sessions() -> Result<Value, String> {
         None => json!({ "sourceUid": Value::Null, "sessions": [], "skipped": 0 }),
     })
     .await
-    .map_err(|error| format!("列出 VS Code CodeBuddy 插件会话失败: {error}"))
+    .map_err(|error| format!("列出 VS Code WorkBuddy Code 插件会话失败: {error}"))
 }
 
-/// POST /api/vscode-ext/switch —— 注入凭证到 VS Code CodeBuddy 扩展。
+/// POST /api/vscode-ext/switch —— 注入凭证到 VS Code WorkBuddy Code 扩展。
 ///
 /// `copySessions` 非空时，切换前先把勾选的会话复制到目标账号（新 id，加法）并登记关联；
 /// `syncSelections` 非空时，再把关联会话的新增内容同步过去（只同步不复制同样可用）。
@@ -298,140 +157,12 @@ pub async fn vscode_session_links_preview(target_account_id: String) -> Result<V
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub async fn get_codebuddy_ide_status() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(codebuddy_ide::status)
-        .await
-        .map_err(|error| format!("查询 CodeBuddy IDE 状态失败: {error}"))
-}
-
-/// GET /api/jetbrains/status —— JetBrains IDE（IDEA / PyCharm）CodeBuddy 插件状态。
-///
-/// async + spawn_blocking：状态检测会跑 CIM / tasklist 等子进程，账号页每次挂载
-/// 都会刷新，若在主线程执行会造成页面卡顿/闪窗。
-#[tauri::command]
-pub async fn get_jetbrains_status() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(jetbrains::status)
-        .await
-        .map_err(|error| format!("查询 JetBrains IDE 状态失败: {error}"))
-}
-
-/// POST /api/jetbrains/switch —— 注入凭证到 JetBrains IDE 的 CodeBuddy 插件。
-///
-/// `restart` 缺省 true：IDE 正在运行时由后端「优雅退出 → 写入 → 重新打开」，
-/// 传 false 则退回「请先完全退出 IDE」的手动模式。
-/// `configDirs` 可选：目标配置目录名列表（如 ["PyCharm2026.2"]），缺省 / 空数组
-/// = 全部装了插件的 IDE；非空时只写所选目录、只关闭/重开这些目录的运行实例。
-///
-/// async + spawn_blocking：等待 IDE 退出 + 读写 secret-storage.xml 都可能阻塞。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn switch_jetbrains_account(
-    account_id: String,
-    restart: Option<bool>,
-    config_dirs: Option<Vec<String>>,
-) -> Result<Value, String> {
-    if account_id.trim().is_empty() {
-        return Err("缺少 accountId".to_string());
-    }
-    let dirs = config_dirs.filter(|list| !list.is_empty());
-    tauri::async_runtime::spawn_blocking(move || {
-        jetbrains::switch_account(&account_id, restart.unwrap_or(true), dirs.as_deref())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// POST /api/jetbrains/detect —— 读取本机 JetBrains IDE 插件当前登录并尝试匹配账号库。
-///
-/// async + spawn_blocking：会读多份 secret-storage.xml，避免阻塞主线程。
-#[tauri::command]
-pub async fn detect_jetbrains_account() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(jetbrains::detect_current_account)
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-/// POST /api/codebuddy-ide/switch —— 注入凭证到 CodeBuddy IDE（国际版），可选复制 / 同步会话。
-///
-/// `copySessions` 非空时，切换前先把勾选的会话复制到目标账号（默认沿用会话 id，
-/// 目标已有同 id 时才重随机）并登记关联；`syncSelections` 非空时，再把关联会话的
-/// 新增内容同步过去（只同步不复制同样可用）。两者都为空时行为与纯切换逐字一致。
-///
-/// async + spawn_blocking：切换会关闭并重启 CodeBuddy，可能阻塞数十秒，
-/// 与 WorkBuddy 切换同理，若在同步 command（主线程）执行会卡死整个 UI。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn switch_codebuddy_ide_account(
-    account_id: String,
-    restart: Option<bool>,
-    copy_sessions: Option<Vec<vscode_session::CopyItem>>,
-    sync_selections: Option<Value>,
-) -> Result<Value, String> {
-    if account_id.trim().is_empty() {
-        return Err("缺少 accountId".to_string());
-    }
-    let restart = restart.unwrap_or(true);
-    let items = copy_sessions.unwrap_or_default();
-    // 入参形状由 core 校验（缺 groupId / previewToken / mode 一律拒绝）；这里只做透传。
-    let sync_selections = session::parse_sync_selections(sync_selections.as_ref())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        if items.is_empty() && sync_selections.is_empty() {
-            codebuddy_ide::switch_account(&account_id, restart)
-        } else {
-            codebuddy_ide_session::switch_codebuddy_intl_ide_with_copy(
-                &account_id,
-                restart,
-                &items,
-                &sync_selections,
-            )
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// GET /api/codebuddy-ide/sessions —— 列出当前国际版 IDE 账号可复制的会话。
-///
-/// async + spawn_blocking：会扫描 IDE 会话目录（可能较大）并读取本机登录 secret，
-/// 避免阻塞主线程。未登录/未安装时返回空列表而非报错（供前端渲染空态）。
-#[tauri::command]
-pub async fn list_codebuddy_intl_ide_sessions() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(codebuddy_ide_session::list_current_intl_ide_sessions)
-        .await
-        .map_err(|error| format!("列出 CodeBuddy IDE 会话失败: {error}"))
-}
-
-/// POST /api/codebuddy-ide/session-links —— 预览「当前国际版 IDE 账号 → 目标账号」可同步的关联会话。
-///
-/// 只读：每组的 `defaultChecked` 与 `availableModes` 是前端勾选权限的唯一来源。
-/// async + spawn_blocking：会扫描会话目录并读取正文，避免阻塞 UI。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn codebuddy_intl_ide_session_links_preview(
-    target_account_id: String,
-) -> Result<Value, String> {
-    if target_account_id.trim().is_empty() {
-        return Err("缺少 targetAccountId".to_string());
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        let target = account::find_account(&target_account_id).ok_or("目标账号不存在")?;
-        codebuddy_ide_session_sync::links_preview_intl(&target)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 /// POST /api/vscode-ext/detect —— 读取本机 VS Code 扩展当前登录并尝试匹配账号库。
 ///
 /// async + spawn_blocking：会通过 Safe Storage 读取子进程，避免阻塞主线程。
 #[tauri::command]
 pub async fn detect_vscode_ext_account() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(vscode_ext::detect_current_account)
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn detect_codebuddy_ide_account() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(codebuddy_ide::detect_current_account)
         .await
         .map_err(|e| e.to_string())?
 }
@@ -508,60 +239,6 @@ pub fn import_accounts(file_text: String, indexes: Vec<usize>) -> Result<Value, 
         "skipped": result.skipped,
         "overwritten": result.overwritten,
     }))
-}
-
-/// 打开系统设置授权面板。默认「完全磁盘访问」（该 anchor 各版本均有效）；
-/// 传 `target="app_management"` 尝试「App 管理」（macOS 15+，部分版本不支持深链）。
-///
-/// 使用 macOS 13+ 深链接格式（`com.apple.settings.PrivacySecurity.extension?Privacy_*`）。
-#[tauri::command]
-pub fn open_permission_settings(target: Option<String>) -> Result<(), String> {
-    let t = target.unwrap_or_else(|| "all_files".to_string());
-    let url = match t.as_str() {
-        "app_management" => {
-            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AppManagement"
-        }
-        _ => {
-            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles"
-        }
-    };
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    Ok(())
-}
-
-/// 权限自检：尝试在认证文件目录写/删探针文件，确认完全磁盘访问等授权是否生效。
-///
-/// 探针放在该档位的登录态文件旁边（两档位同目录，`variant` 缺省国内版）。
-#[tauri::command]
-pub fn check_auth_permission(variant: Option<String>) -> Value {
-    let variant = WbVariant::parse(variant.as_deref());
-    let path = auth_file::auth_file_path(variant);
-    // 由档位路径派生探针名，避免再写一份档位相关的文件名。
-    let probe = path.with_extension("info.probe");
-    match std::fs::write(&probe, "probe") {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            json!({ "ok": true, "variant": variant.as_str(), "message": "认证目录可写，权限正常" })
-        }
-        Err(e) => json!({
-            "ok": false,
-            "variant": variant.as_str(),
-            "error": e.to_string(),
-            "dir": path.parent().map(|p| p.to_string_lossy().to_string()),
-            "hint": "请在 系统设置→隐私与安全性 中授权：优先「App 管理」开启 wb-switch，若没有则去「完全磁盘访问」把 wb-switch 拖进去；授权后需重启 App 生效",
-        }),
-    }
-}
-
-/// 在 Finder 中显示当前 App（便于拖拽到「完全磁盘访问」授权框）。
-#[tauri::command]
-pub fn reveal_app_in_finder() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let _ = std::process::Command::new("open")
-        .arg("-R")
-        .arg(&exe)
-        .spawn();
-    Ok(())
 }
 
 /// POST /api/switch —— 切换账号（备份 → 关进程 → 恢复/复制/同步会话 → 写认证 → 重启）。
@@ -1197,46 +874,6 @@ pub fn save_auto_travel_config(config: Value) -> Result<Value, String> {
     Ok(saved)
 }
 
-// ---------------------------------------------------------------------------
-// 自动轮换（CodeBuddy CLI）
-// ---------------------------------------------------------------------------
-
-/// GET /api/rotate/config —— 自动轮换配置。
-#[tauri::command]
-pub fn get_auto_rotate_config() -> Value {
-    crate::modules::config::load_auto_rotate_config()
-}
-
-/// POST /api/rotate/config —— 保存自动轮换配置。
-#[tauri::command]
-pub fn save_auto_rotate_config(config: Value) -> Result<Value, String> {
-    crate::modules::config::save_auto_rotate_config(&config).map_err(|e| e.to_string())?;
-    Ok(crate::modules::config::load_auto_rotate_config())
-}
-
-/// GET /api/rotate/status —— 轮换状态（配置 + 上次检查/切换）。
-#[tauri::command]
-pub fn rotate_status() -> Value {
-    rotate::rotate_status()
-}
-
-/// POST /api/rotate/run —— 手动触发一次轮换检查。
-///
-/// 返回体里的 `notify`（若因存活门控被推迟且未超当日预算）由宿主投递系统通知；
-/// 无头 server 只返回该字段，不投递。
-#[tauri::command]
-pub async fn run_rotate(app: tauri::AppHandle) -> Value {
-    let result = rotate::run_rotate_cycle().await;
-    crate::deliver_rotate_notify(&app, &result);
-    result
-}
-
-/// GET /api/rotate/logs —— 最近轮换日志。
-#[tauri::command]
-pub fn get_rotate_logs() -> Value {
-    json!({ "logs": rotate::rotate_logs() })
-}
-
 /// POST /api/refresh-token —— 单账号刷新 token。
 #[tauri::command]
 pub async fn refresh_account_token(account_id: String) -> Result<Value, String> {
@@ -1293,7 +930,7 @@ pub fn update_download(app: tauri::AppHandle) -> Result<(), String> {
 /// POST /api/update/restart —— 安装已下载的更新包并重启应用。
 ///
 /// 安装时机在用户点「重启以完成升级」时：Windows 安装器要求应用退出才能完成安装，
-/// macOS 安装可能触发 `/Applications` 写授权，都不适合在下载完成时静默执行。
+/// 不适合在下载完成时静默执行。
 #[tauri::command]
 pub async fn update_restart(app: tauri::AppHandle) -> Result<(), String> {
     crate::update_service::restart(&app).await
@@ -1321,27 +958,16 @@ pub(crate) fn relaunch_app_inner<R: tauri::Runtime>(
             true
         }
     });
-    // 先放弃单例身份（删除 socket，并在 macOS 上释放 flock）再交棒：否则新进程
-    // 可能在旧 listener / 锁消失前连上或抢锁失败，出现「旧进程已退、新进程也退出」
-    // 而应用彻底消失。
+    // 先放弃单例身份再交棒：否则新进程可能在旧 listener 消失前连上，
+    // 出现「旧进程已退、新进程也退出」而应用彻底消失。
     #[cfg(desktop)]
     tauri_plugin_single_instance::destroy(_app);
-    #[cfg(target_os = "macos")]
-    crate::instance_lock::release(_app);
     // 新进程会重新拉起采集服务；旧进程留着既占住安装目录里的 exe（更新后就是新包的
     // 文件），也会让新版本连到旧运行时。
     crate::runtime_process::terminate();
     match std::process::Command::new(executable).args(args).spawn() {
         Ok(_) => std::process::exit(0),
-        Err(e) => {
-            // 已经放弃单例身份：要么把锁拿回来继续跑，要么退出。
-            // 不允许「无锁继续运行」（否则之后再启动就会双开）。
-            #[cfg(target_os = "macos")]
-            if !crate::instance_lock::reacquire(_app) {
-                std::process::exit(0);
-            }
-            Err(format!("启动应用失败: {e}"))
-        }
+        Err(e) => Err(format!("启动应用失败: {e}")),
     }
 }
 

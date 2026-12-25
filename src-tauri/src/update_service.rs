@@ -32,8 +32,6 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 const BUSY_MESSAGE: &str = "更新任务正在进行中，请稍候";
 const NO_PACKAGE_MESSAGE: &str = "没有可安装的更新包，请先下载更新包";
-const DEMO_DOWNLOAD_MESSAGE: &str = "演示模式已跳过更新下载";
-const DEMO_RESTART_MESSAGE: &str = "演示模式已跳过更新安装";
 
 /// 更新阶段。前端与托盘菜单都只读这一份状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -317,9 +315,6 @@ pub async fn check<R: Runtime>(app: &AppHandle<R>, proxy: Option<&str>, force: b
 /// 下载在后台任务里进行（含重新 check 一次以拿到 `Update` 句柄），因此托盘与前端
 /// 都不需要等网络；重复调用由 `BUSY` 拒绝。
 pub fn start_download<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    if crate::is_screenshot_demo() {
-        return Err(DEMO_DOWNLOAD_MESSAGE.to_string());
-    }
     let Some(busy) = BusyGuard::acquire() else {
         eprintln!("[更新] 已有任务在跑，跳过本次下载");
         return Err(BUSY_MESSAGE.to_string());
@@ -366,9 +361,6 @@ pub fn start_download<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
 ///
 /// 无包时返回可读错误（不 panic）；安装失败置 Error + 通知，并释放已暂存的包。
 pub async fn restart<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    if crate::is_screenshot_demo() {
-        return Err(DEMO_RESTART_MESSAGE.to_string());
-    }
     // 无包时返回可读错误（不 panic）。
     let package = take_package_for_install()?;
     let Some(_busy) = BusyGuard::acquire() else {

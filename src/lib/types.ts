@@ -1,4 +1,4 @@
-// 与 Rust 后端命令返回结构对齐的类型定义（对照 server.py 各 API 响应）
+// 与 Rust 后端命令返回结构对齐的类型定义
 
 /**
  * WorkBuddy 客户端档位：国内版（cn）/ 国际版（ai）。
@@ -295,7 +295,7 @@ export interface SessionSyncReport {
 // Client-scoped session group directory
 // ---------------------------------------------------------------------------
 
-export type SessionGroupClient = "workbuddy" | "codebuddyIde" | "vscodeExt";
+export type SessionGroupClient = "workbuddy" | "vscodeExt";
 export type SessionGroupStatus = "latest" | "behind" | "diverge" | "missing" | "unknown";
 export type SessionMemberVersionStatus = SessionGroupStatus | "stale" | "superseded";
 
@@ -559,39 +559,10 @@ export interface RateLimitConfig {
   /** 用户点过「卸载 hook」→ 启动时不再自动接入；重新点「接入 hook」清除。 */
   hookOptOut: boolean;
   /**
-   * 是否扫描两个 CodeBuddy IDE 与 VS Code 插件的日志（默认 true）。
-   * 三者的限额都不会带来可用的 hook 事件，日志是唯一的数据源；关闭只影响这三源，
-   * CLI / WorkBuddy 的 hook 实时上报与未接 hook 时的日志兜底不变。
+   * 是否扫描 VS Code WorkBuddy Code 插件的日志（默认 true）。
+   * 插件的限额不会带来可用的 hook 事件，日志是唯一的数据源；关闭只影响该源。
    */
   scanIdeLogs: boolean;
-}
-
-export interface AutoRotateConfig {
-  enabled: boolean;
-  check_interval_minutes: number;
-  cooldown_minutes: number;
-  min_gap_hours: number;
-  min_urgency_hours: number;
-  /** 配置键兼容保留：轮换已改用「会话存活门控」，该值不再参与决策，设置页也不再展示。 */
-  active_guard_minutes: number;
-  min_remaining_credits: number;
-}
-
-export interface RotateLog {
-  ts: number;
-  action: string;
-  reason?: string | null;
-  from?: { id: string; name?: string | null } | null;
-  to?: { id: string; name?: string | null } | null;
-}
-
-export interface RotateStatus {
-  config: AutoRotateConfig;
-  cliConfigured: boolean;
-  activeAccountId: string | null;
-  activeAccountName: string | null;
-  lastCheckAt: number | null;
-  lastSwitchAt: number | null;
 }
 
 export interface CreditResource {
@@ -768,69 +739,9 @@ export interface CreditStatistics {
 
 export interface TokenStatsTotals { total: number; input: number; output: number; cacheRead: number; cacheWrite: number; uncachedInput: number; records: number; cacheHitRate: number | null; }
 export interface TokenStatsGroup extends TokenStatsTotals { key: string; title?: string | null; project?: string; sessionId?: string; }
-/** 一次模型调用的明细行；`total = input + output + cacheWrite`，`uncachedInput = max(0, input - cacheRead)`，`thinking` 是 `output` 中思考过程的 token 数（回复内容 = max(0, output - thinking)），均与聚合口径一致。 */
-export interface TokenStatsRequestRow { timestamp: number; model: string; project: string; sessionId: string; title?: string | null; input: number; output: number; cacheRead: number; cacheWrite: number; uncachedInput: number; thinking: number; total: number; }
 /** `workbuddy-ai` 为国际版本地数据源，与国内版分开统计，数据源缺失时为空集。 */
-export interface TokenStatsSource { source: "workbuddy" | "workbuddy-ai" | "codebuddy-cli" | "codebuddy-ide"; summary: TokenStatsTotals; models: TokenStatsGroup[]; projects: TokenStatsGroup[]; sessions: TokenStatsGroup[]; daily: TokenStatsGroup[]; /** Optional model-specific daily series for trend filtering. */ dailyByModel?: Record<string, TokenStatsGroup[]>; /** 仅 CodeBuddy CLI 来源返回的最近请求明细；旧后端或缺失时按空数组处理。 */ requests?: TokenStatsRequestRow[]; hours: TokenStatsGroup[]; filesScanned: number; parseErrors: number; coverageStartAt?: number | null; coverageEndAt?: number | null; }
+export interface TokenStatsSource { source: "workbuddy" | "workbuddy-ai"; summary: TokenStatsTotals; models: TokenStatsGroup[]; projects: TokenStatsGroup[]; sessions: TokenStatsGroup[]; daily: TokenStatsGroup[]; /** Optional model-specific daily series for trend filtering. */ dailyByModel?: Record<string, TokenStatsGroup[]>; hours: TokenStatsGroup[]; filesScanned: number; parseErrors: number; coverageStartAt?: number | null; coverageEndAt?: number | null; }
 export interface TokenStatistics { generatedAt: number; rangeDays?: number | null; sources: TokenStatsSource[]; }
-
-export interface CodeBuddyCliStatus {
-  configured: boolean;
-  authMode?: "settings-env" | "api-key-helper";
-  environmentOverride?: boolean;
-  settingsPresent: boolean;
-  helperPresent: boolean;
-  helperSupportsAccountIds: boolean;
-  helperCurrent?: boolean;
-  migrationRequired?: boolean;
-  /**
-   * 需要用户介入的脱节：settings.json 里的 Token 已长期匹配不上账号库。
-   *
-   * 与 `syncInProgress` 互斥。保活刷新造成的短暂不一致不算脱节。
-   */
-  syncPending?: boolean;
-  /**
-   * 保活刷新刚换完账号库的 Token、settings.json 尚未同步的正常中间态。
-   *
-   * 仅在账号库 mtime 落在同步宽限窗口内时为真；此时不该提示用户点「更新认证」。
-   */
-  syncInProgress?: boolean;
-  activeIndex: number | null;
-  activeAccountId: string | null;
-  activeAccountName: string | null;
-  /** 当前 CLI 账号所属档位；尚未接入时缺省。 */
-  activeAccountVariant?: WbVariant | null;
-  accountCount: number;
-  statePath: string;
-}
-
-export interface CodeBuddyCliSwitchResult {
-  ok: boolean;
-  configured: boolean;
-  synced: boolean;
-  verified?: boolean;
-  authMode?: "settings-env" | "api-key-helper";
-  activeIndex?: number;
-  activeAccountId?: string;
-  source?: string;
-  skipped?: boolean;
-  regionChanged?: boolean;
-  cliClosed?: boolean;
-  closedProcessCount?: number;
-  message?: string;
-  error?: string;
-}
-
-export interface CodeBuddyCliInstallResult {
-  ok: boolean;
-  configured: boolean;
-  helperPresent: boolean;
-  helperSupportsAccountIds: boolean;
-  verified?: boolean;
-  authMode?: "settings-env" | "api-key-helper";
-  message?: string;
-  error?: string;
-}
 
 export interface GithubConfig {
   owner?: string;
@@ -874,45 +785,11 @@ export interface UpdateSnapshot {
   checkedAt: number | null;
 }
 
-/** CodeBuddy CN IDE（桌面客户端）状态；与 CodeBuddy CLI 独立。 */
-export interface CodeBuddyCnIdeStatus {
-  installed: boolean;
-  running: boolean;
-  /**
-   * 是否存在 IDE 登录态（`state.vscdb` 里有会话 secret 行）。
-   *
-   * 只读查询、不解密；查询失败或文件不存在时为 false。仅用于文案与入口判定，
-   * 不参与切换判定。国内版与国际版 IDE 状态都返回该字段（旧后端可能缺省 `undefined`）。
-   */
-  loggedIn?: boolean;
-  dataDir: string | null;
-  dbPath: string | null;
-  dbExists: boolean;
-  appPath: string | null;
-  activeAccountId: string | null;
-  activeAccountName: string | null;
-  detectedFrom?: string;
-  statePath?: string;
-}
-
-export interface CodeBuddyCnIdeSwitchResult {
-  ok: boolean;
-  account: string;
-  accountId: string;
-  dbPath?: string;
-  restarted?: boolean;
-  message?: string;
-  /** 切换时复制会话的结果（未勾选复制时不返回）。 */
-  sessionCopy?: VscodeSessionCopyResult;
-  /** 切换时同步关联会话的结果（未勾选同步时不返回）。 */
-  sessionSync?: VscodeSessionSyncReport;
-}
-
-/** VS Code 内 CodeBuddy 扩展（tencent-cloud.coding-copilot）状态；与 CN IDE / CLI 独立。 */
+/** VS Code 内 WorkBuddy Code 扩展（tencent-cloud.coding-copilot）状态。 */
 export interface VscodeExtStatus {
   /** VS Code 用户数据目录是否存在。 */
   installed: boolean;
-  /** CodeBuddy 扩展是否已安装（globalStorage/<extensionId> 存在）。 */
+  /** WorkBuddy Code 扩展是否已安装（globalStorage/<extensionId> 存在）。 */
   extensionInstalled: boolean;
   running: boolean;
   /**
@@ -951,48 +828,6 @@ export interface VscodeExtSwitchResult {
   sessionCopy?: VscodeSessionCopyResult;
   /** 切换时同步关联会话的结果（未勾选同步时不返回）。 */
   sessionSync?: VscodeSessionSyncReport;
-}
-
-/** JetBrains IDE 的一条配置目录状态（IDEA / PyCharm 各自独立）。 */
-export interface JetbrainsTargetStatus {
-  /** 配置目录名（如 "PyCharm2026.2"）。 */
-  configDir: string;
-  /** 是否安装了 CodeBuddy 插件（plugins/coding-copilot* 目录存在）。 */
-  pluginInstalled: boolean;
-  running: boolean;
-  /** 是否存在插件登录态（secret-storage.xml 里有会话 secret）。 */
-  loggedIn: boolean;
-  secretPath: string;
-}
-
-export interface JetbrainsStatus {
-  /** 是否存在任一受支持的 JetBrains 配置目录。 */
-  installed: boolean;
-  /** 是否至少一个配置目录安装了 CodeBuddy 插件。 */
-  pluginInstalled: boolean;
-  /** 是否有「装了插件」的 IDE 正在运行。 */
-  running: boolean;
-  /** 是否任一装了插件的目标存在登录态。 */
-  loggedIn: boolean;
-  configRoot: string | null;
-  targets: JetbrainsTargetStatus[];
-  activeAccountId: string | null;
-  activeAccountName: string | null;
-  detectedFrom?: string;
-  statePath?: string;
-}
-
-export interface JetbrainsSwitchResult {
-  ok: boolean;
-  account: string;
-  accountId: string;
-  /** 本次写入的配置目录名列表（一次切换覆盖所有装了插件的 IDE）。 */
-  written?: string[];
-  /** 本次是否真的执行了「关闭并重新打开 IDE」。 */
-  restarted?: boolean;
-  /** 本次切换是否由 wb-switch 关闭了 IDE。 */
-  closedByUs?: boolean;
-  message?: string;
 }
 
 /** VS Code 扩展的一条可复制会话。 */

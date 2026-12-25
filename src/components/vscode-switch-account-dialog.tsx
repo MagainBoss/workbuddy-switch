@@ -279,7 +279,7 @@ export function VscodeSwitchAccountDialog({ open, onOpenChange, account, vscodeE
   const autoClose = running && autoRestart;
   /** 未登录时的追加说明（三态提示共用，渲染为 tooltip 内第二段）。 */
   const notLoggedInHint = notLoggedIn
-    ? "未检测到 VS Code CodeBuddy 插件登录态，将按新会话写入；切换后打开 VS Code 即登录为目标账号。"
+    ? "未检测到 VS Code WorkBuddy Code 插件登录态，将按新会话写入；切换后打开 VS Code 即登录为目标账号。"
     : undefined;
   const emptyHint = emptyStateHint(vscodeExtStatus, loadingSessions, sourceUid, dataRoot, hasCopyable);
   /** 标题行状态图标：三态提示收进 tooltip，仅以图标色调区分正常/警告。 */
@@ -391,7 +391,7 @@ export function VscodeSwitchAccountDialog({ open, onOpenChange, account, vscodeE
             </div>
           </div>
           <DialogDescription>
-            将把所选账号写入 VS Code CodeBuddy 插件；可选把当前账号的会话复制过去，并把关联会话的新内容同步过去。
+            将把所选账号写入 VS Code WorkBuddy Code 插件；可选把当前账号的会话复制过去，并把关联会话的新内容同步过去。
           </DialogDescription>
         </DialogHeader>
 
@@ -501,10 +501,10 @@ function emptyStateHint(
   hasCopyable: boolean,
 ): string {
   if (loading) return "正在加载会话…";
-  if (status && !status.installed) return "未检测到 VS Code，请先安装并登录 CodeBuddy 插件";
-  if (status && !status.extensionInstalled) return "未安装 VS Code CodeBuddy 插件，请先在 VS Code 中安装并登录";
-  if (dataRoot === null) return "未找到 VS Code CodeBuddy 插件数据目录，请先打开 VS Code 并登录插件";
-  if (!sourceUid) return "未检测到 VS Code CodeBuddy 插件当前登录账号，请先在 VS Code 中登录";
+  if (status && !status.installed) return "未检测到 VS Code，请先安装并登录 WorkBuddy Code 插件";
+  if (status && !status.extensionInstalled) return "未安装 VS Code WorkBuddy Code 插件，请先在 VS Code 中安装并登录";
+  if (dataRoot === null) return "未找到 VS Code WorkBuddy Code 插件数据目录，请先打开 VS Code 并登录插件";
+  if (!sourceUid) return "未检测到 VS Code WorkBuddy Code 插件当前登录账号，请先在 VS Code 中登录";
   if (!hasCopyable) return "当前账号暂无可复制的会话（无含正文的历史）";
   return "将当前账号勾选的会话以新 id 复制给目标账号（加法，不影响源账号）";
 }

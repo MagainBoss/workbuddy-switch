@@ -8,7 +8,7 @@ import { Switch } from "@/components/ui/switch";
 import type { VscodeSession } from "@/lib/types";
 
 /**
- * 切号弹窗「复制会话」tab 的共用展示件（VS Code 插件 / CodeBuddy IDE 同形）。
+ * 切号弹窗「复制会话」tab 的共用展示件（WorkBuddy Code 插件同形）。
  *
  * 只负责渲染与收集：勾选集合由父组件持有，空态文案与能力判定由父组件按目标侧状态计算。
  * 会话 id 生成规则（沿用 / 新 id）由后端决定，前端只提交 `{workspaceHash, conversationId}`。

@@ -1,13 +1,10 @@
-//! 扩展数据仓（VS Code 内 CodeBuddy 插件 / CodeBuddy IDE 桌面客户端）会话复制。
+//! 扩展数据仓（VS Code 内 WorkBuddy Code 插件）会话复制。
 //!
-//! 两棵树同根同构，只差客户端段目录名（见 [`SessionStoreSpec`]）：
-//! - VS Code 插件：`<root>/<uid>/VSCode/<uid>/history`（[`VSCODE_STORE`]）；
-//! - CodeBuddy IDE：`<root>/<uid>/CodeBuddyIDE/<uid>/history`（[`CODEBUDDY_IDE_STORE`]）。
+//! 数据仓布局：`<root>/<uid>/VSCode/<uid>/history`（[`VSCODE_STORE`]）。
 //!
 //! 切换账号时，可把「当前账号」的会话（正文 + 索引）复制到「目标账号」目录，
 //! 使目标账号重新打开客户端后能在对应工作区看到并续聊。与桌面版 `session.rs` 同构：
-//! **本地目录复制 + 合并工作区索引**；插件侧副本一律取新 id（[`CopyIdPolicy::AlwaysNew`]），
-//! IDE 侧默认沿用源 id、仅冲突时重随机（[`CopyIdPolicy::KeepUnlessConflict`]）。
+//! **本地目录复制 + 合并工作区索引**；副本一律取新 id。
 //!
 //! 存储布局（Windows 实测）：
 //! ```text
@@ -33,9 +30,6 @@
 //!   索引合并用「读-改-写 + `atomic_write`」，写前把将被改的索引备份到
 //!   `backup_dir()/vscode-sessions/<utc_iso>/`。
 //! - 失败逐条隔离：删临时/成品目录 + 回退该工作区索引，记入 `errors[]`，继续其余条目。
-//!
-//! macOS / Linux 的数据根**未实测**：按同一相对布局 best-effort 推导
-//! （见 [`ext_data_root_candidates`]），仅在对应候选路径真实存在时才使用。
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -51,7 +45,7 @@ use crate::modules::vscode_session_sync;
 /// 会话历史目录名。
 const HISTORY_DIR: &str = "history";
 
-/// 扩展数据仓的分段与备份命名：区分「VS Code 插件」与「CodeBuddy IDE」两棵同构的会话树。
+/// 扩展数据仓的分段与备份命名。
 ///
 /// 布局：`<平台本地数据根>/<app_dir>/Data/<uid>/<client_dir>/<uid>/history/<工作区目录名>/`。
 /// 工作区目录名是**不透明字符串**（实现只做目录枚举与按名复制，不重算 md5）。
@@ -59,24 +53,17 @@ const HISTORY_DIR: &str = "history";
 pub struct SessionStoreSpec {
     /// 应用数据目录名（`CodeBuddyExtension`）。
     pub app_dir: &'static str,
-    /// 客户端段目录名（`VSCode` / `CodeBuddyIDE`）。
+    /// 客户端段目录名（`VSCode`）。
     pub client_dir: &'static str,
     /// 会话索引备份根目录名：`<工具存储根>/backups/<backup_kind>/<utc_iso>/`。
     pub backup_kind: &'static str,
 }
 
-/// VS Code 内 CodeBuddy 插件（`tencent-cloud.coding-copilot`）的数据仓。
+/// VS Code 内 WorkBuddy Code 插件（`tencent-cloud.coding-copilot`）的数据仓。
 pub const VSCODE_STORE: SessionStoreSpec = SessionStoreSpec {
     app_dir: "CodeBuddyExtension",
     client_dir: "VSCode",
     backup_kind: "vscode-sessions",
-};
-
-/// CodeBuddy IDE（国内版桌面客户端）的数据仓：与插件同根，只有客户端段不同。
-pub const CODEBUDDY_IDE_STORE: SessionStoreSpec = SessionStoreSpec {
-    app_dir: "CodeBuddyExtension",
-    client_dir: "CodeBuddyIDE",
-    backup_kind: "codebuddy-ide-sessions",
 };
 
 /// 待复制的会话引用（工作区 hash + 会话 id）。
@@ -94,20 +81,16 @@ pub struct CopyItem {
 pub(crate) enum CopyIdPolicy {
     /// 副本一律取新 id（VS Code 插件：扩展按 id 归类，复制体必须与源区分）。
     AlwaysNew,
-    /// 默认沿用源 id，仅当目标工作区已存在同 id 时取新 id 并重写引用
-    /// （CodeBuddy IDE：真机实测沿用 id 的目标账号可直接加载；冲突重随机避免覆盖既有会话）。
-    KeepUnlessConflict,
 }
 
 /// 复制策略：id 生成方式与目标工作区索引的写入范围。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CopyOptions {
-    /// 副本 id 策略（见 [`CopyIdPolicy`]）。
+    /// 副本 id 策略（目前固定取新 id，保留字段以兼容调用点）。
     pub id_policy: CopyIdPolicy,
     /// 是否把合并后的索引同步写入目标工作区的 `.index_bak.json`。
     ///
-    /// 插件侧写（扩展自用的索引备份需要与主索引一致）；IDE 侧**不写**——目标侧原有的
-    /// `.index_bak.json` 保持原样，不存在也不新建（见 codebuddy-ide-target 契约）。
+    /// 是否把合并后的索引同步写入目标工作区的 `.index_bak.json`。
     pub write_workspace_index_backup: bool,
 }
 
@@ -115,12 +98,6 @@ pub(crate) struct CopyOptions {
 pub(crate) const VSCODE_COPY: CopyOptions = CopyOptions {
     id_policy: CopyIdPolicy::AlwaysNew,
     write_workspace_index_backup: true,
-};
-
-/// CodeBuddy IDE 侧的复制策略（沿用 id，冲突才重随机；不动目标侧索引备份）。
-pub(crate) const IDE_COPY: CopyOptions = CopyOptions {
-    id_policy: CopyIdPolicy::KeepUnlessConflict,
-    write_workspace_index_backup: false,
 };
 
 // ---------------------------------------------------------------------------
@@ -132,31 +109,10 @@ pub(crate) const IDE_COPY: CopyOptions = CopyOptions {
 /// - Windows：`%LOCALAPPDATA%\<app_dir>\Data`（插件侧实测）。
 /// - macOS / Linux：按同一相对布局推导（**未实测**），仅作 best-effort 兜底。
 pub fn store_data_root_candidates(spec: SessionStoreSpec) -> Vec<PathBuf> {
-    let bases: Vec<PathBuf> = {
-        #[cfg(target_os = "windows")]
-        {
-            [dirs::data_local_dir(), dirs::cache_dir()]
-                .into_iter()
-                .flatten()
-                .collect()
-        }
-        #[cfg(target_os = "macos")]
-        {
-            // ~/Library/Application Support 与 ~/Library/Caches（未实测）。
-            [dirs::data_dir(), dirs::cache_dir()]
-                .into_iter()
-                .flatten()
-                .collect()
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            // $XDG_DATA_HOME（~/.local/share）与 $XDG_CACHE_HOME（~/.cache）（未实测）。
-            [dirs::data_dir(), dirs::cache_dir()]
-                .into_iter()
-                .flatten()
-                .collect()
-        }
-    };
+    let bases: Vec<PathBuf> = [dirs::data_local_dir(), dirs::cache_dir()]
+        .into_iter()
+        .flatten()
+        .collect();
     let mut out: Vec<PathBuf> = Vec::new();
     for base in bases {
         let candidate = base.join(spec.app_dir).join("Data");
@@ -457,14 +413,14 @@ pub fn copy_vscode_sessions(target_uid: &str, items: &[CopyItem]) -> Result<Valu
     let source_uid = vscode_ext::active_ext_uid()
         .filter(|uid| is_safe_uid(uid))
         .ok_or_else(|| {
-            "未检测到 VS Code CodeBuddy 插件当前登录账号，无法定位源会话。请先在 VS Code 中登录该插件后重试。"
+            "未检测到 VS Code WorkBuddy Code 插件当前登录账号，无法定位源会话。请先在 VS Code 中登录该插件后重试。"
                 .to_string()
         })?;
     if source_uid == target_uid {
         return Err("源账号与目标账号相同，无需复制会话".to_string());
     }
     let root = ext_data_root()
-        .ok_or_else(|| "未找到 VS Code CodeBuddy 插件数据目录，无法复制会话".to_string())?;
+        .ok_or_else(|| "未找到 VS Code WorkBuddy Code 插件数据目录，无法复制会话".to_string())?;
     let backup_root = backup_dir().join(VSCODE_STORE.backup_kind).join(utc_iso());
     copy_sessions_in(&root, &backup_root, &source_uid, target_uid, items)
 }
@@ -584,7 +540,7 @@ pub(crate) fn copy_sessions_in_with(
     Ok(report)
 }
 
-/// 切换 VS Code CodeBuddy 扩展账号，可选「先复制会话」与「把关联会话的新增内容同步过去」。
+/// 切换 VS Code WorkBuddy Code 扩展账号，可选「先复制会话」与「把关联会话的新增内容同步过去」。
 ///
 /// 时序（D11 / design §7）：校验目标（账号 / `access_token` / 目录 / db，注定失败的先挡掉、
 /// 不关编辑器）→ 关闭（`restart = true` 时；失败即返回，此时编辑器未被触碰）
@@ -607,7 +563,7 @@ pub fn switch_vscode_ext_with_copy(
     let acc =
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
     let target_uid = get_str(&acc, "uid")
-        .ok_or_else(|| "账号缺少 uid，无法定位 VS Code CodeBuddy 插件数据目录".to_string())?;
+        .ok_or_else(|| "账号缺少 uid，无法定位 VS Code WorkBuddy Code 插件数据目录".to_string())?;
 
     // 与 [`vscode_ext::switch_account`] 同序：先把「注定失败」的目标挡在关闭之前，
     // 账号存在但 `access_token` 为空 / 数据目录或 state.vscdb 缺失时不该关掉用户的编辑器。
@@ -635,7 +591,7 @@ pub fn switch_vscode_ext_with_copy(
                         &report,
                     ),
                     None => vec![json!({
-                        "error": "未找到 VS Code CodeBuddy 插件数据目录，未能建立会话关联",
+                        "error": "未找到 VS Code WorkBuddy Code 插件数据目录，未能建立会话关联",
                     })],
                 };
                 if !link_errors.is_empty() {
@@ -917,10 +873,8 @@ fn copy_one_conversation(
     let source_index = read_json(&source_dir.join("index.json"))
         .ok_or_else(|| "源会话 index.json 缺失或损坏".to_string())?;
 
-    let plan = match options.id_policy {
-        CopyIdPolicy::AlwaysNew => Some(RemapPlan::build(&source_index, source_dir)),
-        CopyIdPolicy::KeepUnlessConflict => None,
-    };
+    let _ = options.id_policy;
+    let plan = Some(RemapPlan::build(&source_index, source_dir));
     let new_conversation_id = match &plan {
         Some(_) => gen_hex32(),
         // 冲突判定把「索引条目」与「磁盘目录」都算上：既不覆盖目标既有会话，也不产生重复条目。

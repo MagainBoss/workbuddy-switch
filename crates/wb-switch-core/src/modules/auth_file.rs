@@ -94,21 +94,12 @@ fn acquire_app_auth_locks(targets: &[PathBuf]) -> Result<Vec<AppAuthLock>, Strin
 
 /// WorkBuddy 应用路径（按档位）。
 pub fn workbuddy_app_path(variant: WbVariant) -> PathBuf {
-    #[cfg(target_os = "macos")]
-    return crate::modules::process::macos_workbuddy_app_path(variant);
-
-    #[cfg(target_os = "windows")]
-    {
-        // 探测顺序：运行进程 Path → 缓存 → 注册表 → 环境变量/盘符扫描。
-        // 都找不到时返回 LOCALAPPDATA 默认路径，供启动失败文案写出尝试路径。
-        if let Some(exe) = crate::modules::process::windows_workbuddy_exe_path(variant) {
-            return exe;
-        }
-        crate::modules::process::windows_default_app_path(variant)
+    // 探测顺序：运行进程 Path → 缓存 → 注册表 → 环境变量/盘符扫描。
+    // 都找不到时返回 LOCALAPPDATA 默认路径，供启动失败文案写出尝试路径。
+    if let Some(exe) = crate::modules::process::windows_workbuddy_exe_path(variant) {
+        return exe;
     }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    return variant.linux_app_path();
+    crate::modules::process::windows_default_app_path(variant)
 }
 
 /// 读取认证文件 JSON；不存在或解析失败返回 None。

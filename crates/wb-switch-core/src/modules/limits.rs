@@ -2,10 +2,10 @@
 //! 官方给出的恢复时刻」。
 //!
 //! 两条通路合并（`get_rate_limits()`）：
-//! - **hook 通路**（`rate_limit_events.rs`）：CLI 与 WorkBuddy 两档位的 `Stop` / `FinalStop`
+//! - **hook 通路**（`rate_limit_events.rs`）：WorkBuddy 两档位的 `Stop` / `FinalStop`
 //!   payload 里直接带限额文案与模型，实时归因、秒级可见；这些来源已接 hook 时不扫日志。
-//! - **日志扫描**（本模块）：两个 CodeBuddy IDE 与 VS Code 内的 CodeBuddy 插件只走这条
-//!   （受 `scanIdeLogs` 开关约束）；CLI / WorkBuddy 只在**该处没接上 hook**（未安装 / 条目被删 /
+//! - **日志扫描**（本模块）：VS Code 内的 WorkBuddy Code 插件只走这条
+//!   （受 `scanIdeLogs` 开关约束）；WorkBuddy 只在**该处没接上 hook**（未安装 / 条目被删 /
 //!   配置写坏）时按来源逐个回退。扫描按 5 分钟节流并缓存，`scannedAt` 是最近一次真实扫描的时刻。
 //!
 //! 插件为什么不能走 hook：插件的 `Stop` payload **不含** `last_assistant_message`（本机实测
@@ -18,16 +18,12 @@
 //! 与 CLI 是最近 2 个日期目录，两个 IDE 与插件按文件 mtime 收窗）；重置时刻直接采用日志原文 /
 //! payload 原文给出的官方值，不自建限流窗口模型。
 //!
-//! 六个来源各扫一遍（PRD D1：插件宿主共享根 `CodeBuddyExtension/Logs/CodeBuddyIDE/` 与 CN
-//! IDE 真身重复记录同一次 429，**不扫**；本工具只扫插件在 VS Code 里的那一份 `Logs/VSCode/`）：
+//! 三个来源各扫一遍（本工具只扫插件在 VS Code 里的那一份 `Logs/VSCode/`）：
 //!
 //! | 来源 | 日志根 | 格式 | 枚举 | 归因 |
 //! |---|---|---|---|---|
 //! | WorkBuddy 国内版 / 国际版 | `~/.workbuddy*/logs` | `WorkBuddy` | 日期目录 | `sessions` 表 |
-//! | CodeBuddy CLI | `~/.codebuddy/logs` | `WorkBuddy` | 日期目录 | 日志内鉴权 uid → 轮换状态文件 |
-//! | CodeBuddy IDE | `<data_dir>/logs` | `Ide` | 会话目录 + mtime | 日志内鉴权 uid → IDE 状态文件 |
-//! | CodeBuddy CN IDE | `<data_dir>/logs` | `Ide` | 会话目录 + mtime | 同上 |
-//! | CodeBuddy 插件（VS Code） | `<app_dir>/Logs/VSCode` | `Plugin` | 日期目录 + mtime | 日志内 `currentUid` → 插件状态文件 |
+//! | WorkBuddy Code 插件（VS Code） | `<app_dir>/Logs/VSCode` | `Plugin` | 日期目录 + mtime | 日志内 `currentUid` → 插件状态文件 |
 //!
 //! 一次返回全部账号的当前受限状态——扫描本身就是全局的，按账号调用会把同一份日志扫 N 遍。
 //!
@@ -45,11 +41,10 @@ use chrono::{FixedOffset, Local, NaiveDate, NaiveDateTime, TimeZone};
 use serde_json::{json, Value};
 
 use crate::modules::account;
-use crate::modules::config::{codebuddy_config_dir, home_dir, now_ms, store_dir};
+use crate::modules::config::{now_ms, store_dir};
 use crate::modules::rate_limit_hook::{hook_marker, needs_log_scan, SETTINGS_FILE_NAME};
 use crate::modules::session::{open_db, table_exists, workbuddy_db_path};
 use crate::modules::variant::WbVariant;
-use crate::modules::vscode_cn_inject::{codebuddy_ide_data_dir, CodeBuddyIdeFlavor};
 
 /// 日志根目录名（档位/IDE 数据根下）。
 const LOG_DIR_NAME: &str = "logs";
@@ -68,19 +63,6 @@ const WINDOW_DAYS: usize = 2;
 /// 一天的毫秒数（mtime 收窗用）。
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// CodeBuddy CLI 数据根目录名（三平台同构；仅测试断言默认目录布局用）。
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const CLI_DATA_DIR: &str = ".codebuddy";
-
-/// CodeBuddy CLI 轮换状态目录名（`rotate.rs` / `codebuddy_cli.rs` 的写入方）。
-pub(crate) const CLI_ROTATE_DIR: &str = ".codebuddy-rotate";
-
-/// 状态文件名（`rotate.rs` / `codebuddy_ide.rs` / `codebuddy_cn_ide.rs` 的写入方）。
-///
-/// 与写入方保持同名：这里只读回落的 `activeAccountId`（账号库的 `id`，不是 uid）。
-pub(crate) const CLI_STATE_FILE: &str = "state.json";
-const IDE_STATE_FILE: &str = "codebuddy_ide.json";
-const CN_IDE_STATE_FILE: &str = "codebuddy_cn_ide.json";
 /// 插件（VS Code 扩展）状态文件（`vscode_ext.rs` 的写入方），同样只读回落的 `activeAccountId`。
 const VSCODE_EXT_STATE_FILE: &str = "vscode_ext.json";
 
@@ -227,6 +209,7 @@ const BUSINESS_TS_ALT_FORMAT: &str = "%Y/%m/%d %H:%M:%S%.3f";
 
 /// 日志格式族：决定「行首时间戳 / 事件 id / 模型归因」三处适配。
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Ide / 鉴权变体仅用于历史日志格式解析测试
 enum LogFormat {
     /// `[9/15/2026, 6:19:48 PM.755] … (requestId/sessionId)`：WorkBuddy 两档位与 CodeBuddy CLI。
     WorkBuddy,
@@ -259,6 +242,7 @@ impl LogFormat {
 
 /// 鉴权行标记：顺序扫描时据此维护「事件前最近一次 uid」，是新来源唯一的时态可靠账号线索。
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 enum AuthMarker {
     /// WorkBuddy 两档位：日志里没有账号 uid，归因走 `sessions` 表。
     None,
@@ -1487,22 +1471,12 @@ fn build_payload(resolved: Vec<Resolved>, scanned_at: i64) -> Value {
     })
 }
 
-/// CodeBuddy CLI 日志根（`$CODEBUDDY_CONFIG_DIR/logs` 或 `~/.codebuddy/logs`）。
-fn cli_logs_root() -> PathBuf {
-    codebuddy_config_dir().join(LOG_DIR_NAME)
-}
-
-/// CodeBuddy CLI 轮换状态文件（`~/.codebuddy-rotate/state.json`）。
-fn cli_state_path() -> PathBuf {
-    home_dir().join(CLI_ROTATE_DIR).join(CLI_STATE_FILE)
-}
-
 /// 插件（VS Code 扩展）状态文件（`~/.wb-switch/vscode_ext.json`）。
 fn vscode_ext_state_path() -> PathBuf {
     store_dir().join(VSCODE_EXT_STATE_FILE)
 }
 
-/// CodeBuddy 插件（VS Code 扩展）的业务日志根：`<app data>/CodeBuddyExtension/Logs/VSCode`。
+/// WorkBuddy Code 插件（VS Code 扩展）的业务日志根：`<app data>/CodeBuddyExtension/Logs/VSCode`。
 ///
 /// 与插件的 `Data/` 同根（Windows 实测 `%LOCALAPPDATA%\CodeBuddyExtension\Logs\VSCode`），
 /// 各平台的应用数据根交给 `dirs`：Windows 是 `%LOCALAPPDATA%`、macOS 是
@@ -1542,11 +1516,7 @@ const SCAN_MIN_INTERVAL_MS: i64 = 5 * 60 * 1000;
 enum ScanSource {
     /// WorkBuddy 客户端（两档位各算一个来源）。
     WorkBuddy(WbVariant),
-    /// CodeBuddy CLI（与 VS Code 插件**共用** `~/.codebuddy/settings.json`）。
-    Cli,
-    /// CodeBuddy IDE 的一个形态（429 不触发任何事件；`scanIdeLogs` 开启且数据根存在才扫）。
-    Ide(CodeBuddyIdeFlavor),
-    /// VS Code 内的 CodeBuddy 插件（`Stop` payload 不带限额文案，日志是唯一数据源）。
+    /// VS Code 内的 WorkBuddy Code 插件（`Stop` payload 不带限额文案，日志是唯一数据源）。
     VscodeExt,
 }
 
@@ -1556,10 +1526,7 @@ impl ScanSource {
         match self {
             Self::WorkBuddy(WbVariant::Cn) => 0,
             Self::WorkBuddy(WbVariant::Ai) => 1,
-            Self::Cli => 2,
-            Self::Ide(CodeBuddyIdeFlavor::Intl) => 3,
-            Self::Ide(CodeBuddyIdeFlavor::Cn) => 4,
-            Self::VscodeExt => 5,
+            Self::VscodeExt => 2,
         }
     }
 }
@@ -1571,10 +1538,10 @@ struct ScanScope(u8);
 impl ScanScope {
     /// 一个来源都不扫。
     const NONE: Self = Self(0);
-    /// 全量六源。生产路径的范围一律由 `scan_scope` 按来源算出（可能正好是它），
+    /// 全量来源。生产路径的范围一律由 `scan_scope` 按来源算出（可能正好是它），
     /// 这里保留给缓存超集语义的测试用。
     #[cfg(test)]
-    const ALL: Self = Self(0b11_1111);
+    const ALL: Self = Self(0b0000_0111);
 
     fn insert(&mut self, source: ScanSource) {
         self.0 |= 1 << source.bit();
@@ -1592,9 +1559,9 @@ impl ScanScope {
 
 /// 扫描范围判定的输入路径（显式传入：单测注入 tempdir，不触碰真实配置）。
 struct ScanRoots {
-    /// 需要按「数据根存在 且 该处未注册 hook」判定的来源：CLI 与 WorkBuddy 两档位。
+    /// 需要按「数据根存在 且 该处未注册 hook」判定的来源：WorkBuddy 两档位。
     hook_sources: Vec<(ScanSource, PathBuf, PathBuf)>,
-    /// 只判「目录存在」的来源：两个 IDE（数据根）与 VS Code 插件（日志根）。
+    /// 只判「目录存在」的来源：VS Code 插件（日志根）。
     log_sources: Vec<(ScanSource, PathBuf)>,
     /// 本工具 hook 脚本的绝对路径（配置里的 marker）。
     marker: String,
@@ -1611,19 +1578,7 @@ impl ScanRoots {
                 root.join(SETTINGS_FILE_NAME),
             ));
         }
-        let cli_root = codebuddy_config_dir();
-        hook_sources.push((
-            ScanSource::Cli,
-            cli_root.clone(),
-            cli_root.join(SETTINGS_FILE_NAME),
-        ));
-        let mut log_sources: Vec<(ScanSource, PathBuf)> =
-            [CodeBuddyIdeFlavor::Intl, CodeBuddyIdeFlavor::Cn]
-                .into_iter()
-                .filter_map(|flavor| {
-                    codebuddy_ide_data_dir(flavor).map(|dir| (ScanSource::Ide(flavor), dir))
-                })
-                .collect();
+        let mut log_sources: Vec<(ScanSource, PathBuf)> = Vec::new();
         // 插件只在日志根真实存在（装了插件且跑过）时入范围；定位不到平台目录时同样跳过。
         if let Some(root) = plugin_logs_root() {
             log_sources.push((ScanSource::VscodeExt, root));
@@ -1638,9 +1593,9 @@ impl ScanRoots {
 
 /// 逐来源扫描范围：
 ///
-/// - CLI / WorkBuddy(x)：数据根存在 **且** 该处配置未注册本工具 hook —— 某处注册失败
+/// - WorkBuddy(x)：数据根存在 **且** 该处配置未注册本工具 hook —— 某处注册失败
 ///   （非法 JSON / 用户手删条目）时只有那一处回退日志扫描，其余来源继续走事件通路；
-/// - IDE(x) / 插件：`scan_ide_logs` 开启 **且** 目录存在才扫（两者的 429 都不会带来可用的
+/// - 插件：`scan_ide_logs` 开启 **且** 目录存在才扫（插件的 429 不会带来可用的
 ///   hook 事件，日志是唯一数据源；开关关闭时一律不入范围）。
 fn scan_scope(roots: &ScanRoots, scan_ide_logs: bool) -> ScanScope {
     let mut scope = ScanScope::NONE;
@@ -1666,7 +1621,7 @@ fn scan_ide_logs_of(cfg: &Value) -> bool {
         .unwrap_or(true)
 }
 
-/// 当前配置是否扫描两个 CodeBuddy IDE 与 VS Code 插件的日志。
+/// 当前配置是否扫描 VS Code WorkBuddy Code 插件的日志。
 fn scan_ide_logs_enabled() -> bool {
     scan_ide_logs_of(&crate::modules::config::load_rate_limit_config())
 }
@@ -1734,59 +1689,15 @@ fn scan_sources(scope: ScanScope) -> Vec<Resolved> {
         );
         resolved.extend(resolve(variant, &events));
     }
-    // ② CodeBuddy CLI：日志与 WorkBuddy 同格式（时间戳/事件 id/模型归因全部兼容），
-    // 但会话不在 WorkBuddy 的 `sessions` 表里，归因走日志内鉴权 uid + 轮换状态文件回落。
-    if scope.contains(ScanSource::Cli) {
-        let uid_to_account = account_id_by_uid();
-        let cli = collect_events(
-            &cli_logs_root(),
-            LogFormat::WorkBuddy,
-            AuthMarker::AuthDoInitProbe,
-        );
-        resolved.extend(resolve_by_uid(
-            &cli,
-            &uid_to_account,
-            &ActiveAccount::load(&cli_state_path()),
-        ));
-    }
-    // ③ 两个 CodeBuddy IDE：同一份 Ide 格式与同一套归因，只有日志根与状态文件不同。
-    //
-    // **不扫** `CodeBuddyExtension/Logs/CodeBuddyIDE/`：它是插件宿主的跨 App 共享日志根，
-    // 与 CN IDE 真身重复记录同一次 429（同一 requestId、行时间差 3 ms），扫它会重复展示
-    // 且档位归属不清（PRD D1）。
-    let mut uid_to_account: Option<HashMap<String, String>> = None;
-    for (flavor, state_file) in [
-        (CodeBuddyIdeFlavor::Intl, IDE_STATE_FILE),
-        (CodeBuddyIdeFlavor::Cn, CN_IDE_STATE_FILE),
-    ] {
-        if !scope.contains(ScanSource::Ide(flavor)) {
-            continue;
-        }
-        // 该 IDE 的数据目录不可定位（平台不支持）时跳过，不是错误。
-        let Some(data_dir) = codebuddy_ide_data_dir(flavor) else {
-            continue;
-        };
-        let events = collect_events(
-            &data_dir.join(LOG_DIR_NAME),
-            LogFormat::Ide,
-            AuthMarker::AuthSessionChanged,
-        );
-        let uid_to_account = uid_to_account.get_or_insert_with(account_id_by_uid);
-        resolved.extend(resolve_by_uid(
-            &events,
-            uid_to_account,
-            &ActiveAccount::load(&store_dir().join(state_file)),
-        ));
-    }
-    // ④ VS Code 内的 CodeBuddy 插件：与 IDE 同一套 ACP agent 日志内容（行首时间戳不同），
-    // 归因走日志内 `currentUid` → 账号库；回落到插件状态文件（`updatedAt ≤ 事件时刻` 门控）。
+    // ② VS Code 内的 WorkBuddy Code 插件：ACP agent 日志，归因走日志内 `currentUid` →
+    // 账号库；回落到插件状态文件（`updatedAt ≤ 事件时刻` 门控）。
     if scope.contains(ScanSource::VscodeExt) {
         if let Some(root) = plugin_logs_root() {
             let events = collect_events(&root, LogFormat::Plugin, AuthMarker::PluginCurrentUid);
-            let uid_to_account = uid_to_account.get_or_insert_with(account_id_by_uid);
+            let uid_to_account = account_id_by_uid();
             resolved.extend(resolve_by_uid(
                 &events,
-                uid_to_account,
+                &uid_to_account,
                 &ActiveAccount::load(&vscode_ext_state_path()),
             ));
         }
@@ -1797,8 +1708,8 @@ fn scan_sources(scope: ScanScope) -> Vec<Resolved> {
 /// 全部账号当前的模型限额状态。
 ///
 /// 两条通路合并：
-/// - **hook 通路**（CLI / WorkBuddy 两档位）：事件驱动、实时归因，由 `rate_limit_events` 持有；
-/// - **日志扫描**（两个 IDE 与 VS Code 插件只走这条，受 `scanIdeLogs` 开关约束；CLI / WorkBuddy
+/// - **hook 通路**（WorkBuddy 两档位）：事件驱动、实时归因，由 `rate_limit_events` 持有；
+/// - **日志扫描**（VS Code 插件只走这条，受 `scanIdeLogs` 开关约束；WorkBuddy
 ///   只在「该处未注册 hook」时回退扫描）：按 `SCAN_MIN_INTERVAL_MS` 节流，合并后的 `scannedAt`
 ///   是**最近一次真实扫描**的时刻（前端据此节流）。
 ///
@@ -2867,13 +2778,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// CLI 的日志根与状态文件都挂在用户主目录下（跨平台由 `home_dir()` 兜住）。
-    #[test]
-    fn cli_source_paths_live_under_the_home_directory() {
-        assert!(cli_logs_root().ends_with(Path::new(CLI_DATA_DIR).join(LOG_DIR_NAME)));
-        assert!(cli_state_path().ends_with(Path::new(CLI_ROTATE_DIR).join(CLI_STATE_FILE)));
-    }
-
     // -----------------------------------------------------------------------
     // CodeBuddy IDE / CodeBuddy CN IDE
     // -----------------------------------------------------------------------
@@ -3153,27 +3057,6 @@ mod tests {
         assert!(collect_events(&empty, LogFormat::Ide, AuthMarker::AuthSessionChanged).is_empty());
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&empty).ok();
-    }
-
-    /// 两个 IDE 的日志根各自指向自己的数据目录（平台分支在 `codebuddy_ide_data_dir` 内）。
-    #[test]
-    fn the_two_ide_sources_use_distinct_data_roots() {
-        let (Some(intl), Some(cn)) = (
-            codebuddy_ide_data_dir(CodeBuddyIdeFlavor::Intl),
-            codebuddy_ide_data_dir(CodeBuddyIdeFlavor::Cn),
-        ) else {
-            // 该平台定位不到配置目录时不适用（与运行时代码同样跳过）。
-            return;
-        };
-        assert_ne!(intl, cn);
-        assert_eq!(
-            intl.file_name().and_then(|name| name.to_str()),
-            Some("CodeBuddy")
-        );
-        assert_eq!(
-            cn.file_name().and_then(|name| name.to_str()),
-            Some("CodeBuddy CN")
-        );
     }
 
     // -----------------------------------------------------------------------
@@ -3564,7 +3447,7 @@ mod tests {
     fn fallback_state_file_only_counts_when_updated_before_the_event() {
         let dir = temp_dir("fallback");
         std::fs::create_dir_all(&dir).expect("临时目录");
-        let path = dir.join(CLI_STATE_FILE);
+        let path = dir.join("state.json");
         let events = [event_without_uid(1_500)];
         let no_uid = HashMap::new();
 
@@ -3604,7 +3487,7 @@ mod tests {
     fn uid_match_wins_over_the_state_file_fallback() {
         let dir = temp_dir("uid-wins");
         std::fs::create_dir_all(&dir).expect("临时目录");
-        let path = dir.join(IDE_STATE_FILE);
+        let path = dir.join("vscode_ext.json");
         std::fs::write(
             &path,
             json!({ "activeAccountId": "acc-stale", "updatedAt": 1 }).to_string(),
@@ -3638,20 +3521,18 @@ mod tests {
     /// 扫描范围是位图：缓存命中要求「缓存范围 ⊇ 请求范围」，且受 5 分钟节流约束。
     #[test]
     fn scan_scope_and_cache_require_a_superset() {
-        let mut cli = ScanScope::NONE;
-        cli.insert(ScanSource::Cli);
-        let mut ides = ScanScope::NONE;
-        ides.insert(ScanSource::Ide(CodeBuddyIdeFlavor::Intl));
-        ides.insert(ScanSource::Ide(CodeBuddyIdeFlavor::Cn));
+        let mut wb = ScanScope::NONE;
+        wb.insert(ScanSource::WorkBuddy(WbVariant::Cn));
+        let mut plugin = ScanScope::NONE;
+        plugin.insert(ScanSource::VscodeExt);
 
         assert!(ScanScope::NONE.covers(ScanScope::NONE));
-        assert!(!ScanScope::NONE.covers(cli));
-        assert!(ScanScope::ALL.covers(ides));
-        assert!(!ides.covers(ScanScope::ALL));
-        assert!(!ides.covers(cli));
-        // 位图按来源独立：插入 IDE 不影响 CLI。
-        assert!(ides.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Cn)));
-        assert!(!ides.contains(ScanSource::WorkBuddy(WbVariant::Ai)));
+        assert!(!ScanScope::NONE.covers(wb));
+        assert!(ScanScope::ALL.covers(plugin));
+        assert!(!plugin.covers(ScanScope::ALL));
+        assert!(!plugin.covers(wb));
+        assert!(wb.contains(ScanSource::WorkBuddy(WbVariant::Cn)));
+        assert!(!wb.contains(ScanSource::WorkBuddy(WbVariant::Ai)));
 
         let now = 1_000_000;
         let cache = ScanCache {
@@ -3660,31 +3541,29 @@ mod tests {
             entries: Vec::new(),
         };
         assert!(
-            cache.covers(ides, now + SCAN_MIN_INTERVAL_MS - 1),
-            "未过期且范围是超集 → 命中（装 hook 后只扫 IDE 的请求由全量缓存满足）"
+            cache.covers(plugin, now + SCAN_MIN_INTERVAL_MS - 1),
+            "未过期且范围是超集 → 命中"
         );
         assert!(
-            !cache.covers(ides, now + SCAN_MIN_INTERVAL_MS),
+            !cache.covers(plugin, now + SCAN_MIN_INTERVAL_MS),
             "过期缓存不命中"
         );
         let narrow = ScanCache {
             at: now,
-            scope: ides,
+            scope: plugin,
             entries: Vec::new(),
         };
         assert!(
             !narrow.covers(ScanScope::ALL, now),
             "范围不足（子集）不命中，必须重扫"
         );
-        assert!(narrow.covers(ides, now), "同一范围命中");
+        assert!(narrow.covers(plugin, now), "同一范围命中");
     }
-
-    /// 测试用扫描范围输入：`dir` 下按固定名字放 CLI / WorkBuddy 两档位 / 两个 IDE 的数据根
+    /// 测试用扫描范围输入：`dir` 下按固定名字放 WorkBuddy 两档位的数据根
     /// 与插件的日志根。
     ///
     /// 只拼路径，不建目录 / 文件：存在性与配置内容由各测试自己决定。
     fn scan_roots_for(dir: &Path, marker: &str) -> ScanRoots {
-        let cli_root = dir.join(".codebuddy");
         let wb_cn = dir.join(".workbuddy");
         let wb_ai = dir.join(".workbuddy-ai");
         ScanRoots {
@@ -3699,23 +3578,8 @@ mod tests {
                     wb_ai.clone(),
                     wb_ai.join(SETTINGS_FILE_NAME),
                 ),
-                (
-                    ScanSource::Cli,
-                    cli_root.clone(),
-                    cli_root.join(SETTINGS_FILE_NAME),
-                ),
             ],
-            log_sources: vec![
-                (
-                    ScanSource::Ide(CodeBuddyIdeFlavor::Intl),
-                    dir.join("CodeBuddy"),
-                ),
-                (
-                    ScanSource::Ide(CodeBuddyIdeFlavor::Cn),
-                    dir.join("CodeBuddy CN"),
-                ),
-                (ScanSource::VscodeExt, plugin_logs_dir_under(dir)),
-            ],
+            log_sources: vec![(ScanSource::VscodeExt, plugin_logs_dir_under(dir))],
             marker: marker.to_string(),
         }
     }
@@ -3754,122 +3618,71 @@ mod tests {
     /// - 数据根不存在 → 不扫（也不因其缺失而报错）；
     /// - 数据根存在且该处未注册 hook → 扫（某处注册失败只有那一处回退）；
     /// - 数据根存在且已注册 hook → 不扫（交给事件通路）；
-    /// - IDE 数据根 / 插件日志根存在且 `scanIdeLogs` 开启 → 扫（它们的 429 都不会带来可用事件）。
+    /// - 插件日志根存在且 `scanIdeLogs` 开启 → 扫（插件的 429 不会带来可用事件）。
     #[test]
     fn scan_scope_is_decided_per_source() {
         let dir = temp_dir("scan-scope");
         let marker = quoted_marker(&dir);
         let registered = registered_settings(&marker);
 
-        let cli_root = dir.join(".codebuddy");
         let wb_cn = dir.join(".workbuddy");
-        let ide_intl = dir.join("CodeBuddy");
-        let ide_cn = dir.join("CodeBuddy CN");
+        let wb_ai = dir.join(".workbuddy-ai");
         let plugin_logs = plugin_logs_dir_under(&dir);
-        // 已安装：CLI（已注册）、WorkBuddy 国内版（配置里**没有** marker）、两个 IDE、插件。
-        std::fs::create_dir_all(&cli_root).expect("CLI 数据根");
-        std::fs::write(cli_root.join(SETTINGS_FILE_NAME), &registered).expect("CLI 配置");
+        // 已安装：WorkBuddy 国内版（配置里**没有** marker）、插件；国际版未安装。
         std::fs::create_dir_all(&wb_cn).expect("WorkBuddy 数据根");
         std::fs::write(wb_cn.join(SETTINGS_FILE_NAME), "{}").expect("WorkBuddy 配置");
-        std::fs::create_dir_all(&ide_intl).expect("IDE 数据根");
-        std::fs::create_dir_all(&ide_cn).expect("CN IDE 数据根");
         std::fs::create_dir_all(&plugin_logs).expect("插件日志根");
 
         let roots = scan_roots_for(&dir, &marker);
-
         let scope = scan_scope(&roots, true);
-        assert!(
-            !scope.contains(ScanSource::Cli),
-            "已注册 hook 的来源不扫日志"
-        );
-        assert!(
-            scope.contains(ScanSource::WorkBuddy(WbVariant::Cn)),
-            "未注册的来源回退日志扫描"
-        );
-        assert!(
-            !scope.contains(ScanSource::WorkBuddy(WbVariant::Ai)),
-            "不存在的数据根不参与扫描，也不因其缺失报错"
-        );
-        assert!(scope.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Intl)));
-        assert!(scope.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Cn)));
-        assert!(
-            scope.contains(ScanSource::VscodeExt),
-            "插件日志根存在即入范围（插件没有可用的限额 hook 事件）"
-        );
-
-        // 用户手删了 CLI 的条目 → 只有 CLI 回退扫描，其余来源不受影响。
-        std::fs::write(cli_root.join(SETTINGS_FILE_NAME), "{}").expect("手删条目");
-        let scope = scan_scope(&roots, true);
-        assert!(
-            scope.contains(ScanSource::Cli),
-            "条目被删的来源必须回退扫描"
-        );
         assert!(scope.contains(ScanSource::WorkBuddy(WbVariant::Cn)));
+        assert!(!scope.contains(ScanSource::WorkBuddy(WbVariant::Ai)));
+        assert!(scope.contains(ScanSource::VscodeExt));
 
         // 某处配置写坏（非法 JSON）按「未注册」处理 → 该来源回退扫描。
-        std::fs::write(cli_root.join(SETTINGS_FILE_NAME), "{ not json").expect("写坏配置");
-        assert!(scan_scope(&roots, true).contains(ScanSource::Cli));
+        std::fs::write(wb_cn.join(SETTINGS_FILE_NAME), "{ not json").expect("写坏配置");
+        assert!(scan_scope(&roots, true).contains(ScanSource::WorkBuddy(WbVariant::Cn)));
 
-        // 注册齐全 + 数据根都在 → 只剩两个 IDE 与插件。
-        std::fs::write(cli_root.join(SETTINGS_FILE_NAME), &registered).expect("重新注册");
+        // 注册齐全 + 数据根都在 → 只剩插件。
         std::fs::write(wb_cn.join(SETTINGS_FILE_NAME), &registered).expect("注册 WorkBuddy");
         let scope = scan_scope(&roots, true);
-        assert!(!scope.contains(ScanSource::Cli));
         assert!(!scope.contains(ScanSource::WorkBuddy(WbVariant::Cn)));
-        assert!(scope.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Intl)));
-        assert!(scope.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Cn)));
         assert!(scope.contains(ScanSource::VscodeExt));
 
         // 插件没装（日志根不存在）→ 不入范围，也不因其缺失报错。
         std::fs::remove_dir_all(&plugin_logs).expect("移除插件日志根");
         assert!(!scan_scope(&roots, true).contains(ScanSource::VscodeExt));
+        let _ = wb_ai;
 
         std::fs::remove_dir_all(&dir).ok();
     }
-
-    /// `scanIdeLogs = false` **只关两个 IDE 与插件**：CLI / WorkBuddy 的逐来源判定完全不变。
+    /// `scanIdeLogs = false` **只关插件**：WorkBuddy 的逐来源判定完全不变。
     #[test]
     fn log_scan_switch_excludes_only_the_log_only_sources() {
         let dir = temp_dir("ide-switch");
         let marker = quoted_marker(&dir);
         let registered = registered_settings(&marker);
 
-        let cli_root = dir.join(".codebuddy");
         let wb_cn = dir.join(".workbuddy");
-        std::fs::create_dir_all(&cli_root).expect("CLI 数据根");
-        std::fs::write(cli_root.join(SETTINGS_FILE_NAME), &registered).expect("CLI 配置");
         std::fs::create_dir_all(&wb_cn).expect("WorkBuddy 数据根");
         std::fs::write(wb_cn.join(SETTINGS_FILE_NAME), "{}").expect("WorkBuddy 配置");
-        std::fs::create_dir_all(dir.join("CodeBuddy")).expect("IDE 数据根");
-        std::fs::create_dir_all(dir.join("CodeBuddy CN")).expect("CN IDE 数据根");
         std::fs::create_dir_all(plugin_logs_dir_under(&dir)).expect("插件日志根");
 
         let roots = scan_roots_for(&dir, &marker);
 
-        // 关闭：两个 IDE 与插件一个都不扫；CLI（已注册）仍不扫、WorkBuddy（未注册）仍回退扫描。
+        // 关闭：插件不扫；WorkBuddy（未注册 hook）仍回退扫描。
         let off = scan_scope(&roots, false);
-        assert!(!off.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Intl)));
-        assert!(!off.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Cn)));
         assert!(!off.contains(ScanSource::VscodeExt));
-        assert!(
-            !off.contains(ScanSource::Cli),
-            "已注册 hook 的判定不因 IDE 开关改变"
-        );
-        assert!(
-            off.contains(ScanSource::WorkBuddy(WbVariant::Cn)),
-            "未接 hook 的档位仍回退日志扫描"
-        );
+        assert!(off.contains(ScanSource::WorkBuddy(WbVariant::Cn)));
 
-        // 重新开启 → 两个 IDE 与插件回到范围（是关闭时的超集）。
+        // 重新开启 → 插件回到范围（是关闭时的超集）。
         let on = scan_scope(&roots, true);
-        assert!(on.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Intl)));
-        assert!(on.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Cn)));
         assert!(on.contains(ScanSource::VscodeExt));
         assert!(on.covers(off), "开启是关闭的超集");
 
+        let _ = &registered;
         std::fs::remove_dir_all(&dir).ok();
     }
-
     /// 缓存作废语义 + 保存配置的范围同步。
     ///
     /// 装 / 卸 hook 与开关类变更共用同一条：**只清缓存**，下一次扫描严格按请求的 scope 走。
@@ -3935,16 +3748,14 @@ mod tests {
         //    都由同一条 `scan_scope` 计算覆盖。
         let root = temp_dir("cache-sync-scope");
         let marker = quoted_marker(&root);
-        let cli_root = root.join(".codebuddy");
-        std::fs::create_dir_all(&cli_root).expect("CLI 数据根");
-        std::fs::write(
-            cli_root.join(SETTINGS_FILE_NAME),
-            registered_settings(&marker),
-        )
-        .expect("CLI 配置");
+        let wb_cn = root.join(".workbuddy");
+        std::fs::create_dir_all(&wb_cn).expect("WorkBuddy 数据根");
+        std::fs::write(wb_cn.join(SETTINGS_FILE_NAME), registered_settings(&marker))
+            .expect("WorkBuddy 配置");
         invalidate_scan_cache();
         assert!(
-            !scan_scope(&scan_roots_for(&root, &marker), true).contains(ScanSource::Cli),
+            !scan_scope(&scan_roots_for(&root, &marker), true)
+                .contains(ScanSource::WorkBuddy(WbVariant::Cn)),
             "已注册 hook 的来源始终不扫日志"
         );
         std::fs::remove_dir_all(&root).ok();

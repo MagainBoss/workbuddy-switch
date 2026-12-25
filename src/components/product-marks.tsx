@@ -1,6 +1,5 @@
 import { cn } from "@/lib/utils";
 import workbuddyIcon from "@/assets/workbuddy-official-icon.png";
-import codebuddyCnIdeIcon from "@/assets/codebuddy-cn-ide-icon.png";
 
 const appIconUrl = `${import.meta.env.BASE_URL}icon-transparent.png`;
 
@@ -10,9 +9,7 @@ interface MarkProps {
 }
 
 /**
- * WorkBuddy 官方应用图标（从 WorkBuddy.app 的 icon.icns 提取）。
- * 与 CodeBuddy IDE 图标同为标准 macOS app icon 风格（约 10% 透明边距），
- * 放大 118% 居中裁掉透明圈后与 CodeBuddy 系列图标视觉一致。
+ * WorkBuddy 官方应用图标。
  */
 export function WorkBuddyMark({ size = 32, className }: MarkProps) {
   return (
@@ -31,10 +28,8 @@ export function WorkBuddyMark({ size = 32, className }: MarkProps) {
 }
 
 /**
- * 档位角标：复用官方图标 + 角标区分档位，不新画图形，
- * 保持与既有 WorkBuddy / CodeBuddy 标记同一套圆角与配色。
+ * 档位角标：复用官方图标 + 角标区分档位，不新画图形。
  * 角标文案为 `INTL`（4 字符，比圆形 badge 宽），故按内容撑成胶囊并收紧字号。
- * WorkBuddy 与 CodeBuddy IDE 的档位标记共用这一份实现。
  */
 function IntlBadge({ size }: { size: number }) {
   const badge = Math.max(11, Math.round(size * 0.46));
@@ -75,62 +70,12 @@ export function AppIconMark({ size = 32, className }: MarkProps) {
   );
 }
 
-export function CodeBuddyMark({ size = 32, className }: MarkProps) {
-  const icon = Math.max(10, Math.round(size));
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        "inline-flex shrink-0 items-center justify-center rounded-[22%] border border-white/10 bg-zinc-950 text-zinc-50 shadow-sm",
-        className,
-      )}
-      style={{ width: size, height: size, fontSize: icon }}
-    >
-      <svg
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2.2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        className="size-[1em]"
-      >
-        <path d="M4.4 7.4 10.4 12 4.4 16.6" />
-        <path d="M13 16.6h7" />
-      </svg>
-    </span>
-  );
-}
-
 /**
- * CodeBuddy IDE（桌面客户端）官方应用图标。
- * 源图四周自带约 9% 透明边距：正方形图 + object-cover 不会触发任何缩放，
- * 必须先把图放大到 122% 再居中裁剪，才能把透明圈裁掉并与 WorkBuddy 的
- * 全幅 logo 达到同样的视觉大小（裁剪仅落在透明边距上，几乎不伤画面）。
- */
-export function CodeBuddyCnIdeMark({ size = 32, className }: MarkProps) {
-  return (
-    <span
-      aria-hidden
-      className={cn("relative inline-flex shrink-0 overflow-hidden", className)}
-      style={{ width: size, height: size }}
-    >
-      <img
-        src={codebuddyCnIdeIcon}
-        alt=""
-        className="absolute left-1/2 top-1/2 size-[122%] max-w-none -translate-x-1/2 -translate-y-1/2 object-cover"
-      />
-    </span>
-  );
-}
-
-/**
- * VS Code 内 CodeBuddy 扩展标记：**无底块，直接画扩展官方字形**。
+ * VS Code 内 WorkBuddy Code 扩展标记：**无底块，直接画扩展官方字形**。
  *
  * - 字形取自扩展自带的 `resources/copilot.svg`（24×24 六边形 + S 形镂空，`fill-rule: evenodd`）；
- * - viewBox 裁到字形包围盒 `2.1 0.63 19.8 22.74`（去掉原图四周约 8% 空白）后 `size-full` 铺满：
- *   字形高度等于调用方给的 `size`，与相邻满幅 app 图标（WorkBuddy / CodeBuddy IDE）视觉等大；
- * - `currentColor` 着色：浅色主题下深色字形、深色主题下浅色字形，颜色随所在按钮 / 文字。
+ * - viewBox 裁到字形包围盒 `2.1 0.63 19.8 22.74`（去掉原图四周约 8% 空白）后 `size-full` 铺满；
+ * - `currentColor` 着色：颜色随所在按钮 / 文字。
  */
 export function VscodeExtMark({ size = 32, className }: MarkProps) {
   return (
@@ -151,25 +96,7 @@ export function VscodeExtMark({ size = 32, className }: MarkProps) {
   );
 }
 
-/**
- * CodeBuddy IDE 国际版标记：同一官方图标 + INTL 角标。
- * 依据 `variantUsesIntlCodebuddyIde()` —— 国际版档位下 IDE 切的是 CodeBuddy.app，
- * 与国内版的 CodeBuddy CN 是两个客户端，故用同一套角标区分。
- */
-export function CodeBuddyAiIdeMark({ size = 32, className }: MarkProps) {
-  return (
-    <span
-      aria-hidden
-      className={cn("relative inline-flex shrink-0", className)}
-      style={{ width: size, height: size }}
-    >
-      <CodeBuddyCnIdeMark size={size} />
-      <IntlBadge size={size} />
-    </span>
-  );
-}
-
-/** VS Code 内 CodeBuddy 扩展的国际版标记：同一字形 + INTL 角标（插件账号分国内 / 国际区）。 */
+/** VS Code 内 WorkBuddy Code 扩展的国际版标记：同一字形 + INTL 角标（插件账号分国内 / 国际区）。 */
 export function VscodeExtAiMark({ size = 32, className }: MarkProps) {
   return (
     <span
@@ -179,38 +106,6 @@ export function VscodeExtAiMark({ size = 32, className }: MarkProps) {
     >
       <VscodeExtMark size={size} />
       <IntlBadge size={size} />
-    </span>
-  );
-}
-
-/**
- * JetBrains IDE（IntelliJ IDEA / PyCharm）标记：官方 2021 品牌字块的简化版。
- *
- * 黑色圆角方块 + 右下角品牌渐变斜条（粉→黄→绿），不用真实 logo 资产，
- * 与相邻的深色 CodeBuddy / VS Code 字块视觉密度一致。
- */
-export function JetbrainsMark({ size = 32, className }: MarkProps) {
-  const id = `jb-gradient-${size}`;
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        "inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[22%] border border-white/10 bg-zinc-950 shadow-sm",
-        className,
-      )}
-      style={{ width: size, height: size }}
-    >
-      <svg viewBox="0 0 24 24" className="size-[72%]" fill="none">
-        <defs>
-          <linearGradient id={id} x1="12" y1="20" x2="20" y2="12" gradientUnits="userSpaceOnUse">
-            <stop offset="0" stopColor="#EE318C" />
-            <stop offset="0.5" stopColor="#FDB60D" />
-            <stop offset="1" stopColor="#21D789" />
-          </linearGradient>
-        </defs>
-        <rect x="12" y="12" width="10" height="10" fill={`url(#${id})`} />
-        <rect x="2" y="2" width="7" height="3" fill="#EEEDFF" />
-      </svg>
     </span>
   );
 }
