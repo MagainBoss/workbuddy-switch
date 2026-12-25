@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::modules::account::{
-    account_display_name, enterprise_id_of, find_account, get_str, is_envelope, upsert_account,
-    variant_of,
+    account_display_name, enterprise_id_of, find_account, get_str, has_envelope_credentials,
+    is_envelope, upsert_account, variant_of,
 };
 use crate::modules::auth_file::{self, AuthCredentialSnapshot};
 use crate::modules::config::{
@@ -225,15 +225,21 @@ fn is_definitive_rejection(code: i64, message: &str) -> bool {
     code == 401 && message.contains("refresh token revoked")
 }
 
-/// 最新一代凭据是否由官方客户端持有（加密信封留档在 `client_auth`）。
+/// 最新一代凭据是否由官方客户端持有：`client_auth` 信封留档，或凭据本身就是
+/// WorkBuddy 5.13+ 的字段级加密信封。
 ///
 /// 客户端续期会把 refresh token 轮转掉，账号库里的明文 refresh token 已被消费；
 /// 再拿明文去刷新会触发服务端复用检测（12153 / 整族吊销），必须让出。
+/// 这类登录同样不能被本应用标记成「需重新登录」（对齐 Magpie：桌面登录永不标记）。
 fn client_owned(account: &Value) -> bool {
     account
         .get("client_auth")
         .map(Value::is_object)
         .unwrap_or(false)
+}
+
+fn client_held(account: &Value) -> bool {
+    client_owned(account) || has_envelope_credentials(account)
 }
 
 /// 第 `failures` 次瞬时失败后要等多久再试：1 分钟起逐次翻倍，封顶 [`MAX_BACKOFF_MS`]。
@@ -381,6 +387,19 @@ fn adopt_from_auth_file(account: &mut Value) -> AuthFilePlan {
             });
             if account.get("client_auth") != Some(&client) {
                 account["client_auth"] = client;
+                // 客户端换了一代：旧的失效标记作废（对齐 Magpie：重新登录/续期后撤掉标记）。
+                if let Some(map) = account.as_object_mut() {
+                    for key in [
+                        "needs_relogin",
+                        "needs_relogin_reason",
+                        "refresh_failures",
+                        "last_refresh_error",
+                        "last_refresh_error_at",
+                        "next_refresh_at",
+                    ] {
+                        map.remove(key);
+                    }
+                }
                 let _ = upsert_account(account);
             }
         }
@@ -520,9 +539,10 @@ pub async fn refresh_account_token_with_outcome(account: Value) -> (Value, Refre
         AuthFilePlan::AppOwned => return (current, RefreshOutcome::AppOwned),
         AuthFilePlan::Ignore => {}
     }
-    // 账号库里的最新一代由官方客户端持有（加密信封）：明文 refresh token 已被客户端
-    // 轮转消费，本进程不能再去刷新。
-    if client_owned(&current) {
+    // 账号库里的最新一代由官方客户端持有（`client_auth` 信封留档，或凭据本身就是
+    // WorkBuddy 5.13+ 的信封形态）：本进程不能再去刷新，也不能按「缺少 refresh token」
+    // 标成需重新登录。
+    if client_held(&current) {
         return (current, RefreshOutcome::AppOwned);
     }
 
@@ -615,7 +635,7 @@ pub async fn refresh_account_token(account: Value) -> Value {
 /// 惰性刷新：expiresAt 缺失或剩余 < lazy_refresh_hours 则刷新。返回最新账号。
 pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
     // 客户端持有的加密信封一代不在这里消费明文 refresh token。
-    if client_owned(&account) {
+    if client_held(&account) {
         return account;
     }
     // 已经在失败退避窗口里：这次不发请求，旧 token 继续用。
@@ -659,17 +679,10 @@ pub async fn prepare_account_for_switch(account_id: &str) -> Result<Value, Strin
         .and_then(Value::as_i64)
         .is_some_and(|exp| exp <= now_ms());
     // 凭据由客户端持有的账号不在此拦截：信封只能原样写回，写回才有登录态。
-    let client_owned = fresh
-        .get("client_auth")
-        .map(Value::is_object)
-        .unwrap_or(false);
+    let client_owned = client_held(&fresh);
     // 除了服务端明确拒绝，没有可续期的 refresh token 同样是「写进去必然掉线」。
     let cannot_renew = plain_refresh_token(&fresh).is_none();
-    if (rejected || cannot_renew)
-        && access_expired
-        && !client_owned
-        && !is_envelope(&fresh, "access_token")
-    {
+    if (rejected || cannot_renew) && access_expired && !client_owned {
         return Err(format!(
             "该账号登录态已失效（{}），切过去会立刻掉线；请先重新扫码登录该账号",
             fresh
@@ -709,8 +722,9 @@ pub async fn run_keepalive_cycle() -> Value {
         if !stale {
             continue;
         }
-        // 官方客户端持有最新一代（client_auth 信封）：保活不碰它的明文 refresh token。
-        if client_owned(&acc) {
+        // 官方客户端持有最新一代（client_auth 信封）或凭据本身就是信封态：保活不碰它，
+        // 也不把客户端持有的登录态标成需重新登录。
+        if client_held(&acc) {
             results.push(json!({
                 "email": account_display_name(&acc),
                 "status": RefreshOutcome::AppOwned.as_str(),
@@ -887,6 +901,19 @@ mod tests {
         assert!(!client_owned(&json!({"uid": "u-2", "refresh_token": "rt"})));
         assert!(!client_owned(&json!({"uid": "u-3", "client_auth": null})));
         assert!(!client_owned(&json!({"uid": "u-4", "client_auth": "bad"})));
+
+        // 凭据本身就是 WorkBuddy 5.13+ 加密信封（本机登录态导入）：同样由客户端持有，
+        // 续期 / 保活不得去刷新或把它标成需重新登录。
+        let envelope_only = json!({
+            "uid": "u-5",
+            "access_token": {"$wbEncrypted": 1, "envelope": "enc-at"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "enc-rt"},
+        });
+        assert!(client_held(&envelope_only));
+        assert!(client_held(&owned));
+        assert!(!client_held(
+            &json!({"uid": "u-6", "access_token": "at", "refresh_token": "rt"})
+        ));
     }
 
     /// 退避按 1 分钟起翻倍并封顶，避免瞬时失败后要么立刻重试、要么永久放弃。

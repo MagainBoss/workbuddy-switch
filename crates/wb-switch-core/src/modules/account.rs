@@ -17,6 +17,15 @@ pub fn is_envelope(v: &Value, key: &str) -> bool {
     matches!(v.get(key), Some(Value::Object(map)) if map.contains_key("$wbEncrypted"))
 }
 
+/// 账号是否持有 WorkBuddy 客户端加密信封形态的凭据（access / refresh 任一）。
+///
+/// WorkBuddy 5.13 起本机认证文件里的令牌全部是信封态（`{$wbEncrypted, envelope}`），
+/// 本应用解不开，只能原样写回；这类登录由客户端持有，不能按「可续期的明文账号」
+/// 判定失效，也不能被保活/续期标记成需重新登录（对齐 Magpie「桌面登录永不标记」）。
+pub fn has_envelope_credentials(acc: &Value) -> bool {
+    is_envelope(acc, "access_token") || is_envelope(acc, "refresh_token")
+}
+
 /// 是否持有未过期的明文 access_token（OAuth 扫码所得形态）。
 /// 无 expiresAt 时视为有效（保守：不因缺字段丢弃明文凭据）。
 fn has_unexpired_plain_token(acc: &Value) -> bool {
@@ -134,6 +143,14 @@ pub fn account_meta(acc: &Value) -> Value {
     let client_expires_at = client_auth
         .and_then(|c| c.get("expiresAt"))
         .and_then(Value::as_i64)
+        // 信封凭据账号（本机加密登录态导入）同样由客户端持有：到期时间在账号记录顶层。
+        .or_else(|| {
+            if has_envelope_credentials(acc) {
+                acc.get("expiresAt").and_then(Value::as_i64)
+            } else {
+                None
+            }
+        })
         .filter(|exp| *exp > now_ms());
     let expires_at = client_expires_at
         .map(|exp| json!(exp))
@@ -703,6 +720,55 @@ mod tests {
         });
         let meta = account_meta(&stale_client);
         assert_eq!(meta["expiresAt"], past);
+        assert_eq!(meta["needsRelogin"], true);
+        assert_eq!(meta["needsReloginReason"], "刷新失败");
+    }
+
+    /// 信封凭据账号（本机 5.13+ 加密登录态导入）由客户端持有：未过期时不报「需重新登录」，
+    /// 过期后才回落为需要处理；纯明文过期账号保持原判定。
+    #[test]
+    fn account_meta_treats_unexpired_envelope_credentials_as_client_held() {
+        let future = now_ms() + 3_600_000;
+        let past = now_ms() - 3_600_000;
+        assert!(has_envelope_credentials(&json!({
+            "access_token": {"$wbEncrypted": 1, "envelope": "e"},
+        })));
+        assert!(has_envelope_credentials(&json!({
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "e"},
+        })));
+        assert!(!has_envelope_credentials(&json!({
+            "access_token": "plain",
+            "refresh_token": "plain",
+        })));
+
+        let live = json!({
+            "id": "a1",
+            "uid": "u-1",
+            "access_token": {"$wbEncrypted": 1, "envelope": "enc-at"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "enc-rt"},
+            "expiresAt": future,
+            "refreshExpiresAt": future,
+            "needs_relogin": true,
+            "needs_relogin_reason": "刷新失败",
+        });
+        let meta = account_meta(&live);
+        assert_eq!(meta["expiresAt"], future);
+        assert_eq!(
+            meta["needsRelogin"], false,
+            "客户端仍持有一代未过期信封凭据，不应显示需重新登录"
+        );
+        assert_eq!(meta["needsReloginReason"], Value::Null);
+
+        let expired = json!({
+            "id": "a2",
+            "uid": "u-2",
+            "access_token": {"$wbEncrypted": 1, "envelope": "enc-at"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "enc-rt"},
+            "expiresAt": past,
+            "needs_relogin": true,
+            "needs_relogin_reason": "刷新失败",
+        });
+        let meta = account_meta(&expired);
         assert_eq!(meta["needsRelogin"], true);
         assert_eq!(meta["needsReloginReason"], "刷新失败");
     }

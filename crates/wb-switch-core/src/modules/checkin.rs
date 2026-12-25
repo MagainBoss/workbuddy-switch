@@ -1199,7 +1199,7 @@ mod tests {
             headers.get("User-Agent").map(String::as_str),
             Some(WbVariant::Ai.checkin_user_agent().as_str())
         );
-        assert!(headers["User-Agent"].contains("WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5"));
+        assert!(headers["User-Agent"].contains("WorkBuddyAI/5.13.4 workbuddy-ai/5.13.4"));
 
         let cn = json!({
             "uid": "u-2",
@@ -1217,7 +1217,7 @@ mod tests {
         let ai_probe = resource_probe_headers(&ai);
         assert_eq!(
             ai_probe.get("User-Agent").map(String::as_str),
-            Some("WorkBuddy/5.12.5")
+            Some("WorkBuddy/5.13.4")
         );
         assert_eq!(
             ai_probe.get("Accept-Language").map(String::as_str),

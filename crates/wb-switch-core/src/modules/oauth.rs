@@ -720,7 +720,7 @@ mod tests {
         );
         assert_eq!(
             oauth_login_url("https://www.workbuddy.ai/login", WbVariant::Ai, "sess"),
-            "https://www.workbuddy.ai/login?version=5.12.5&loginSessionId=sess"
+            "https://www.workbuddy.ai/login?version=5.13.4&loginSessionId=sess"
         );
         assert_eq!(
             oauth_login_url(
@@ -728,7 +728,7 @@ mod tests {
                 WbVariant::Ai,
                 "s"
             ),
-            "https://www.workbuddy.ai/login?state=a&version=5.12.5&loginSessionId=s#/bind"
+            "https://www.workbuddy.ai/login?state=a&version=5.13.4&loginSessionId=s#/bind"
         );
         let cleaned = oauth_login_url(
             "https://x.test/login?loginSessionId=old&state=a&version=1",
@@ -749,7 +749,7 @@ mod tests {
     fn oauth_request_headers_follow_workbuddy_plugin() {
         for (variant, app_ua) in [
             (WbVariant::Cn, "WorkBuddy/5.13.2"),
-            (WbVariant::Ai, "WorkBuddy/5.12.5"),
+            (WbVariant::Ai, "WorkBuddy/5.13.4"),
         ] {
             let state = oauth_state_headers(variant);
             assert_eq!(state.get("User-Agent").map(String::as_str), Some(app_ua));
