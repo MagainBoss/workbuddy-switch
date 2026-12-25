@@ -188,8 +188,8 @@ fn parse(bytes: &[u8]) -> Result<BTreeMap<String, Entry>, String> {
         let template = entry
             .get("template")
             .ok_or_else(|| format!("{id} 缺少 template"))?;
-        let template =
-            Template::parse(template).map_err(|error| format!("{id} 模板无效：{}{}", error.path, error.message))?;
+        let template = Template::parse(template)
+            .map_err(|error| format!("{id} 模板无效：{}{}", error.path, error.message))?;
         if template.id != *id {
             return Err(format!("{id} 与模板 id 不一致"));
         }
@@ -238,7 +238,10 @@ mod tests {
         let mut store = Store::load(&home);
         assert!(store.is_empty());
         store.import(template(), 100).unwrap();
-        assert!(store.import(template(), 200).is_err(), "duplicate id is rejected");
+        assert!(
+            store.import(template(), 200).is_err(),
+            "duplicate id is rejected"
+        );
         let reloaded = Store::load(&home);
         assert_eq!(reloaded.get("example-agent").unwrap().imported_at, 100);
         assert!(reloaded.get("example-agent").unwrap().enabled);

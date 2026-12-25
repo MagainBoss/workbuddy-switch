@@ -110,7 +110,10 @@ fn template_validation_matches_the_shared_fixture() {
     }
     for (name, template) in data["templates"].as_object().unwrap() {
         custom::Template::parse(template).unwrap_or_else(|error| {
-            panic!("template {name} must be valid: {} {}", error.path, error.message)
+            panic!(
+                "template {name} must be valid: {} {}",
+                error.path, error.message
+            )
         });
     }
 }
@@ -122,7 +125,9 @@ fn payload_cases_match_the_shared_fixture() {
         let mut engine = custom::Engine::new();
         let mut last = None;
         for step in case["payloads"].as_array().unwrap() {
-            let template = custom::Template::parse(&data["templates"][step["template"].as_str().unwrap()]).unwrap();
+            let template =
+                custom::Template::parse(&data["templates"][step["template"].as_str().unwrap()])
+                    .unwrap();
             last = Some(engine.apply(&template, &step["payload"], 1_700_000_000_000));
         }
         let outcome = last.unwrap();
@@ -195,7 +200,9 @@ fn check_sequence(collector: &Collector, sequence: &Value) {
             );
         }
         match expected.get("endedBy") {
-            Some(Value::String(value)) => assert_eq!(session["endedBy"], json!(value), "{id} endedBy"),
+            Some(Value::String(value)) => {
+                assert_eq!(session["endedBy"], json!(value), "{id} endedBy")
+            }
             Some(_) => assert!(session["endedBy"].is_null(), "{id} endedBy must be absent"),
             None => {}
         }
@@ -218,12 +225,16 @@ fn check_sequence(collector: &Collector, sequence: &Value) {
                 && event["sessionId"] == json!(session)
                 && match expected["roundId"].as_str() {
                     Some(round) => event["roundId"] == json!(round),
-                    None => expected["roundIdPrefix"]
-                        .as_str()
-                        .is_some_and(|prefix| event["roundId"].as_str().unwrap().starts_with(prefix)),
+                    None => expected["roundIdPrefix"].as_str().is_some_and(|prefix| {
+                        event["roundId"].as_str().unwrap().starts_with(prefix)
+                    }),
                 }
         });
-        assert!(found, "{}: event {kind} for {session} missing", sequence["name"]);
+        assert!(
+            found,
+            "{}: event {kind} for {session} missing",
+            sequence["name"]
+        );
     }
     let diagnostics: Vec<Value> = collector.custom_status()["diagnostics"]
         .as_array()
@@ -299,7 +310,9 @@ fn unknown_or_disabled_integrations_are_rejected_without_sessions() {
         "integration":"codex","payload":{"event_name":"prompt_submitted","session_id":"s"}
     }));
     assert_eq!(builtin["reason"], json!("unknown_integration"));
-    collector.custom_manage(&json!({"action":"disable","id":"example-agent"})).unwrap();
+    collector
+        .custom_manage(&json!({"action":"disable","id":"example-agent"}))
+        .unwrap();
     let disabled = collector.ingest_custom_hook(&json!({
         "integration":"example-agent",
         "payload":{"event_name":"prompt_submitted","session_id":"s","ts":1_700_000_000_000i64}
@@ -327,9 +340,14 @@ fn disable_and_remove_clear_only_that_source() {
         "integration":"minimal-agent","payload":{"kind":"begin","sid":"b"}
     }));
     assert_eq!(collector.hub.sessions.len(), 2);
-    collector.custom_manage(&json!({"action":"remove","id":"example-agent"})).unwrap();
+    collector
+        .custom_manage(&json!({"action":"remove","id":"example-agent"}))
+        .unwrap();
     assert_eq!(collector.hub.sessions.len(), 1);
-    assert!(collector.hub.sessions.contains_key("custom:minimal-agent:b"));
+    assert!(collector
+        .hub
+        .sessions
+        .contains_key("custom:minimal-agent:b"));
     assert!(collector.hub.sources.get("custom:example-agent").is_none());
     assert!(collector.custom_status()["templates"]
         .as_array()
@@ -339,7 +357,13 @@ fn disable_and_remove_clear_only_that_source() {
     assert!(collector
         .custom_manage(&json!({"action":"remove","id":"example-agent"}))
         .is_err());
-    assert!(!home.0.join(".agent-studio/custom-integrations.json").exists() == false);
+    assert!(
+        !home
+            .0
+            .join(".agent-studio/custom-integrations.json")
+            .exists()
+            == false
+    );
 }
 
 #[test]
@@ -354,7 +378,15 @@ fn status_reports_capabilities_command_and_event_times() {
     assert_eq!(template["source"], json!("custom:example-agent"));
     assert_eq!(
         template["capabilities"],
-        json!(["close", "finish:done", "finish:error", "resume", "start", "wait:input", "wait:permission"])
+        json!([
+            "close",
+            "finish:done",
+            "finish:error",
+            "resume",
+            "start",
+            "wait:input",
+            "wait:permission"
+        ])
     );
     assert!(
         template["lastReceivedAt"].is_null(),
@@ -391,7 +423,10 @@ fn duplicate_import_is_rejected_and_keeps_the_first_template() {
         json!("Example Agent")
     );
     let reloaded = home.collector();
-    assert_eq!(reloaded.custom_status()["templates"][0]["name"], json!("Example Agent"));
+    assert_eq!(
+        reloaded.custom_status()["templates"][0]["name"],
+        json!("Example Agent")
+    );
 }
 
 #[test]
@@ -407,9 +442,18 @@ fn preview_maps_without_side_effects() {
     assert_eq!(preview["ok"], json!(true));
     assert_eq!(preview["action"], json!("start"));
     assert_eq!(preview["events"][0]["type"], json!("start"));
-    assert!(collector.hub.sessions.is_empty(), "preview must not create sessions");
-    assert!(collector.custom_status()["templates"].as_array().unwrap().is_empty());
-    assert!(collector.custom_status()["diagnostics"].as_array().unwrap().is_empty());
+    assert!(
+        collector.hub.sessions.is_empty(),
+        "preview must not create sessions"
+    );
+    assert!(collector.custom_status()["templates"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(collector.custom_status()["diagnostics"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     let rejected = collector.custom_preview(&json!({
         "template": template,
         "payload": {"event_name":"prompt_submitted"}
@@ -417,7 +461,8 @@ fn preview_maps_without_side_effects() {
     assert_eq!(rejected["ok"], json!(false));
     assert_eq!(rejected["outcome"], json!("rejected"));
     assert_eq!(rejected["path"], json!("/mapping/sessionId"));
-    let invalid = collector.custom_preview(&json!({"template": {"schemaVersion": 9}, "payload": {}}));
+    let invalid =
+        collector.custom_preview(&json!({"template": {"schemaVersion": 9}, "payload": {}}));
     assert_eq!(invalid["reason"], json!("template_invalid"));
     assert_eq!(invalid["path"], json!("/schemaVersion"));
 }
@@ -434,7 +479,10 @@ fn damaged_store_is_reported_and_builtins_still_start() {
     let mut collector = home.collector();
     let status = collector.custom_status();
     assert_eq!(status["storage"]["ok"], json!(false));
-    assert!(status["storage"]["error"].as_str().unwrap().contains("保留原文件"));
+    assert!(status["storage"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("保留原文件"));
     collector.poll();
     for source in settings::SOURCES {
         assert!(
@@ -443,7 +491,9 @@ fn damaged_store_is_reported_and_builtins_still_start() {
         );
     }
     assert!(collector
-        .custom_manage(&json!({"action":"import","template":fixtures()["templates"]["example"].clone()}))
+        .custom_manage(
+            &json!({"action":"import","template":fixtures()["templates"]["example"].clone()})
+        )
         .unwrap_err()
         .contains("保留原文件"));
     assert_eq!(
@@ -467,9 +517,23 @@ fn enabled_templates_publish_health_rows() {
         "import publishes health immediately; the rail drops a source with no row"
     );
     collector.poll();
-    assert_eq!(collector.hub.sources["custom:example-agent"]["state"], json!("ok"));
-    assert_eq!(collector.hub.sources["custom:minimal-agent"]["state"], json!("ok"));
-    collector.custom_manage(&json!({"action":"disable","id":"minimal-agent"})).unwrap();
-    assert_eq!(collector.hub.sources["custom:minimal-agent"]["state"], json!("disabled"));
-    assert_eq!(collector.hub.sources["custom:example-agent"]["state"], json!("ok"));
+    assert_eq!(
+        collector.hub.sources["custom:example-agent"]["state"],
+        json!("ok")
+    );
+    assert_eq!(
+        collector.hub.sources["custom:minimal-agent"]["state"],
+        json!("ok")
+    );
+    collector
+        .custom_manage(&json!({"action":"disable","id":"minimal-agent"}))
+        .unwrap();
+    assert_eq!(
+        collector.hub.sources["custom:minimal-agent"]["state"],
+        json!("disabled")
+    );
+    assert_eq!(
+        collector.hub.sources["custom:example-agent"]["state"],
+        json!("ok")
+    );
 }

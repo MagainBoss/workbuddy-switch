@@ -13,7 +13,10 @@ enum SessionTarget {
     /// A CodeBuddy VS Code plugin session. The plugin has no URI handler, so the
     /// only addressable thing is the window's folder, which is resolved from the
     /// plugin's own history; `cwd` is a candidate, never the answer by itself.
-    VSCode { session: String, cwd: Option<PathBuf> },
+    VSCode {
+        session: String,
+        cwd: Option<PathBuf>,
+    },
 }
 fn codebuddy_international(edition: Option<&str>) -> bool {
     !matches!(edition, Some("domestic" | "codebuddycn"))
@@ -49,7 +52,11 @@ fn session_target(url: &str) -> Result<SessionTarget, String> {
     if url.starts_with("/api/open-session?") {
         let parsed =
             url::Url::parse(&format!("http://localhost{url}")).map_err(|e| e.to_string())?;
-        let sources: Vec<_> = parsed.query_pairs().filter(|(key, _)| key == "source").map(|(_, value)| value.into_owned()).collect();
+        let sources: Vec<_> = parsed
+            .query_pairs()
+            .filter(|(key, _)| key == "source")
+            .map(|(_, value)| value.into_owned())
+            .collect();
         let edition = parsed
             .query_pairs()
             .find(|(key, _)| key == "edition")
@@ -74,12 +81,21 @@ fn session_target(url: &str) -> Result<SessionTarget, String> {
                 if host.as_deref() != Some("vscode") {
                     return Ok(SessionTarget::App(codebuddy_bundle(edition.as_deref())));
                 }
-                Ok(match session.as_deref().map(str::trim).filter(|id| usable_session_id(id)) {
-                    Some(session) => SessionTarget::VSCode { session: session.to_string(), cwd },
-                    // Without a session id there is nothing to resolve a folder
-                    // from, so only the application itself can be activated.
-                    None => SessionTarget::App(VSCODE_BUNDLE),
-                })
+                Ok(
+                    match session
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| usable_session_id(id))
+                    {
+                        Some(session) => SessionTarget::VSCode {
+                            session: session.to_string(),
+                            cwd,
+                        },
+                        // Without a session id there is nothing to resolve a folder
+                        // from, so only the application itself can be activated.
+                        None => SessionTarget::App(VSCODE_BUNDLE),
+                    },
+                )
             }
             _ => Err("不支持的应用".into()),
         };
@@ -197,7 +213,13 @@ enum BucketFolder {
 fn sanitize_workspace_id(path: &str) -> String {
     base64_encode(path.as_bytes())
         .chars()
-        .map(|byte| if matches!(byte, '/' | '+' | '=') { '_' } else { byte })
+        .map(|byte| {
+            if matches!(byte, '/' | '+' | '=') {
+                '_'
+            } else {
+                byte
+            }
+        })
         .take(64)
         .collect()
 }
@@ -210,7 +232,9 @@ fn decode_bucket_folder(bucket: &str) -> BucketFolder {
         return BucketFolder::Unknown;
     }
     for candidate in bucket_candidates(bucket) {
-        let Ok(text) = std::str::from_utf8(&candidate) else { continue };
+        let Ok(text) = std::str::from_utf8(&candidate) else {
+            continue;
+        };
         // A guess that does not reproduce the bucket would name an unrelated
         // path, so it is never accepted — even when such a path exists.
         if !bucket_matches_folder(bucket, text) {
@@ -276,7 +300,9 @@ fn bucket_candidates(bucket: &str) -> Vec<Vec<u8>> {
         if bucket.len() <= trimmed {
             break;
         }
-        candidates.extend(base64_decode(&desanitize(&bucket[..bucket.len() - trimmed])));
+        candidates.extend(base64_decode(&desanitize(
+            &bucket[..bucket.len() - trimmed],
+        )));
     }
     for flip in 0..bucket.len() {
         if bucket.as_bytes()[flip] != b'_' {
@@ -298,13 +324,18 @@ fn bucket_candidates(bucket: &str) -> Vec<Vec<u8>> {
 /// `_` → `/`: the plugin flattened three base64 characters into one, and away
 /// from the padding only `/` can have been there.
 fn desanitize(text: &str) -> String {
-    text.chars().map(|byte| if byte == '_' { '/' } else { byte }).collect()
+    text.chars()
+        .map(|byte| if byte == '_' { '/' } else { byte })
+        .collect()
 }
 
 /// Standard base64 with optional `=` padding, nothing else. A non-canonical
 /// tail is rejected so a wrong interpretation cannot pass as data.
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let body = text.strip_suffix("==").or_else(|| text.strip_suffix('=')).unwrap_or(text);
+    let body = text
+        .strip_suffix("==")
+        .or_else(|| text.strip_suffix('='))
+        .unwrap_or(text);
     if body.contains('=') || body.len() % 4 == 1 {
         return None;
     }
@@ -345,8 +376,16 @@ fn base64_encode(bytes: &[u8]) -> String {
             | chunk.get(2).copied().unwrap_or(0) as u32;
         out.push(ALPHABET[(group >> 18) as usize & 63] as char);
         out.push(ALPHABET[(group >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { ALPHABET[(group >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { ALPHABET[group as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(group >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[group as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -363,23 +402,25 @@ fn resolve_vscode_folder(
         return None;
     }
     for root in history_roots {
-        let Some(bucket) = bucket_for_session(root, session) else { continue };
+        let Some(bucket) = bucket_for_session(root, session) else {
+            continue;
+        };
         return match decode_bucket_folder(&bucket) {
             BucketFolder::Folder(folder) => Some(folder),
             // The session ran in a window with no folder.
             BucketFolder::RootlessWindow => None,
             // The bucket says nothing on its own, but a `cwd` archived under the
             // same bucket is still that window's own folder.
-            BucketFolder::Unknown => {
-                cwd.filter(|path| usable_folder(path))
-                    .filter(|path| folder_matches_bucket(&bucket, path))
-                    .map(Path::to_path_buf)
-            }
+            BucketFolder::Unknown => cwd
+                .filter(|path| usable_folder(path))
+                .filter(|path| folder_matches_bucket(&bucket, path))
+                .map(Path::to_path_buf),
         };
     }
     // No bucket at all: the plugin is not installed here or changed its layout,
     // so the hook's own cwd is the only candidate left.
-    cwd.filter(|path| usable_folder(path)).map(Path::to_path_buf)
+    cwd.filter(|path| usable_folder(path))
+        .map(Path::to_path_buf)
 }
 
 /// The app bundle location when the app is installed, so `-a` can beat a
@@ -397,17 +438,21 @@ fn installed_app_path(app: &str) -> Option<PathBuf> {
 
 /// Runs an open command and maps its failure to the message the UI shows.
 fn run_command(command: &mut Command) -> Result<(), String> {
-    let output = command.output().map_err(|e| format!("无法调用系统打开服务：{e}"))?;
+    let output = command
+        .output()
+        .map_err(|e| format!("无法调用系统打开服务：{e}"))?;
     if output.status.success() {
         return Ok(());
     }
     let detail = String::from_utf8_lossy(&output.stderr);
     eprintln!("Agent session open failed: {}", detail.trim());
-    Err(if detail.contains("-10814") || detail.contains("Unable to find application") {
-        "系统未找到应用或链接处理程序，请确认应用位置后重试".into()
-    } else {
-        "未能唤起目标 Agent，请打开应用后重试".into()
-    })
+    Err(
+        if detail.contains("-10814") || detail.contains("Unable to find application") {
+            "系统未找到应用或链接处理程序，请确认应用位置后重试".into()
+        } else {
+            "未能唤起目标 Agent，请打开应用后重试".into()
+        },
+    )
 }
 
 /// Opens a folder in VS Code, best target first. `open -a <app> <folder>` makes
@@ -418,7 +463,14 @@ fn run_command(command: &mut Command) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 fn open_vscode_folder(folder: &Path) -> Result<(), String> {
     if let Some(app) = installed_app_path(VSCODE_APP) {
-        if run_command(Command::new("/usr/bin/open").arg("-a").arg(&app).arg(folder)).is_ok() {
+        if run_command(
+            Command::new("/usr/bin/open")
+                .arg("-a")
+                .arg(&app)
+                .arg(folder),
+        )
+        .is_ok()
+        {
             return Ok(());
         }
         let cli = app.join("Contents/Resources/app/bin/code");
@@ -426,7 +478,11 @@ fn open_vscode_folder(folder: &Path) -> Result<(), String> {
             return Ok(());
         }
     }
-    run_command(Command::new("/usr/bin/open").args(["-b", VSCODE_BUNDLE]).arg(folder))
+    run_command(
+        Command::new("/usr/bin/open")
+            .args(["-b", VSCODE_BUNDLE])
+            .arg(folder),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -618,15 +674,42 @@ mod tests {
     }
     #[test]
     fn codebuddy_missing_workspace_activates_app_without_opening_root() {
-        for value in ["/api/open-session?source=codebuddy-ide&edition=domestic", "codebuddycn://file/", "codebuddycn://file"] {
-            assert!(matches!(session_target(value).unwrap(), SessionTarget::App("com.tencent.codebuddycn")));
+        for value in [
+            "/api/open-session?source=codebuddy-ide&edition=domestic",
+            "codebuddycn://file/",
+            "codebuddycn://file",
+        ] {
+            assert!(matches!(
+                session_target(value).unwrap(),
+                SessionTarget::App("com.tencent.codebuddycn")
+            ));
         }
-        for value in ["/api/open-session?source=codebuddy-ide", "/api/open-session?source=codebuddy-ide&edition=international", "codebuddy://file/", "codebuddy://file"] {
-            assert!(matches!(session_target(value).unwrap(), SessionTarget::App("com.tencent.codebuddy")));
+        for value in [
+            "/api/open-session?source=codebuddy-ide",
+            "/api/open-session?source=codebuddy-ide&edition=international",
+            "codebuddy://file/",
+            "codebuddy://file",
+        ] {
+            assert!(matches!(
+                session_target(value).unwrap(),
+                SessionTarget::App("com.tencent.codebuddy")
+            ));
         }
-        assert_eq!(link("codebuddycn://file/Users/apple/project").path(), "/Users/apple/project");
-        assert_eq!(link("codebuddy://file/Users/apple/project").path(), "/Users/apple/project");
-        for value in ["codebuddycn://user@file/", "codebuddy://user@file/", "codebuddycn://other/path", "/api/open-session?source=other", "/api/open-session?source=codeg&source=codebuddy-ide"] {
+        assert_eq!(
+            link("codebuddycn://file/Users/apple/project").path(),
+            "/Users/apple/project"
+        );
+        assert_eq!(
+            link("codebuddy://file/Users/apple/project").path(),
+            "/Users/apple/project"
+        );
+        for value in [
+            "codebuddycn://user@file/",
+            "codebuddy://user@file/",
+            "codebuddycn://other/path",
+            "/api/open-session?source=other",
+            "/api/open-session?source=codeg&source=codebuddy-ide",
+        ] {
             assert!(session_target(value).is_err());
         }
     }
@@ -634,21 +717,32 @@ mod tests {
     fn vscode_plugin_sessions_open_their_folder_or_the_app() {
         // `host=vscode` with a session id hands the folder resolution to the
         // desktop side; the hook's cwd rides along as a candidate, not an answer.
-        match session_target("/api/open-session?source=codebuddy-ide&host=vscode&session=conv-1&cwd=%2Fwork%2Fapp").unwrap() {
+        match session_target(
+            "/api/open-session?source=codebuddy-ide&host=vscode&session=conv-1&cwd=%2Fwork%2Fapp",
+        )
+        .unwrap()
+        {
             SessionTarget::VSCode { session, cwd } => {
                 assert_eq!(session, "conv-1");
                 assert_eq!(cwd.as_deref(), Some(Path::new("/work/app")));
             }
             other => panic!("expected a VS Code target, got {other:?}"),
         }
-        assert!(matches!(session_target("/api/open-session?source=codebuddy-ide&host=vscode&session=conv-1").unwrap(), SessionTarget::VSCode { .. }));
+        assert!(matches!(
+            session_target("/api/open-session?source=codebuddy-ide&host=vscode&session=conv-1")
+                .unwrap(),
+            SessionTarget::VSCode { .. }
+        ));
         // Nothing to resolve a folder from: the application is the whole action.
         for value in [
             "/api/open-session?source=codebuddy-ide&host=vscode",
             "/api/open-session?source=codebuddy-ide&host=vscode&session=",
             "/api/open-session?source=codebuddy-ide&host=vscode&session=%2E%2E%2Fother",
         ] {
-            assert!(matches!(session_target(value).unwrap(), SessionTarget::App("com.microsoft.VSCode")));
+            assert!(matches!(
+                session_target(value).unwrap(),
+                SessionTarget::App("com.microsoft.VSCode")
+            ));
         }
         // `vscode://` is gone: the URL handler always uses the last active window.
         for value in [
@@ -663,14 +757,31 @@ mod tests {
             assert!(session_target(value).is_err());
         }
         // An unknown host value keeps the edition behaviour instead of guessing.
-        assert!(matches!(session_target("/api/open-session?source=codebuddy-ide&host=cursor").unwrap(), SessionTarget::App("com.tencent.codebuddy")));
+        assert!(matches!(
+            session_target("/api/open-session?source=codebuddy-ide&host=cursor").unwrap(),
+            SessionTarget::App("com.tencent.codebuddy")
+        ));
         for (value, app) in [
-            ("/api/open-session?source=codebuddy-ide&host=vscode&edition=domestic", "com.microsoft.VSCode"),
-            ("/api/open-session?source=codebuddy-ide&host=vscode", "com.microsoft.VSCode"),
-            ("/api/open-session?source=codebuddy-ide&host=cursor&edition=domestic", "com.tencent.codebuddycn"),
-            ("/api/open-session?source=codebuddy-ide&host=codebuddy-ide", "com.tencent.codebuddy"),
+            (
+                "/api/open-session?source=codebuddy-ide&host=vscode&edition=domestic",
+                "com.microsoft.VSCode",
+            ),
+            (
+                "/api/open-session?source=codebuddy-ide&host=vscode",
+                "com.microsoft.VSCode",
+            ),
+            (
+                "/api/open-session?source=codebuddy-ide&host=cursor&edition=domestic",
+                "com.tencent.codebuddycn",
+            ),
+            (
+                "/api/open-session?source=codebuddy-ide&host=codebuddy-ide",
+                "com.tencent.codebuddy",
+            ),
         ] {
-            assert!(matches!(session_target(value).unwrap(), SessionTarget::App(found) if found == app));
+            assert!(
+                matches!(session_target(value).unwrap(), SessionTarget::App(found) if found == app)
+            );
         }
         assert!(session_target("/api/open-session?source=codeg&host=vscode").is_ok());
     }
@@ -696,7 +807,10 @@ mod tests {
         let long = format!("d:/{}", "a".repeat(80));
         let cut = sanitize_workspace_id(&long);
         assert_eq!(cut.len(), 64);
-        assert!(folder_matches_bucket(&cut, Path::new(&long.replace('/', "\\"))));
+        assert!(folder_matches_bucket(
+            &cut,
+            Path::new(&long.replace('/', "\\"))
+        ));
     }
 
     #[cfg(target_os = "windows")]
@@ -708,9 +822,10 @@ mod tests {
         let roots = vscode_history_roots();
         assert!(!roots.is_empty());
         assert!(roots.iter().all(|root| root.starts_with(&roaming)));
-        assert!(roots.iter().any(|root| root.ends_with(
-            "User/globalStorage/tencent-cloud.coding-copilot/genie-history"
-        )));
+        assert!(roots
+            .iter()
+            .any(|root| root
+                .ends_with("User/globalStorage/tencent-cloud.coding-copilot/genie-history")));
     }
 
     // The bucket is a base64 of the folder string cut at 64 characters, so these
@@ -739,14 +854,22 @@ mod tests {
         assert!(raw.contains('/') && raw.ends_with('='));
         let bucket = sanitize_workspace_id(folder.to_str().unwrap());
         assert!(bucket[..bucket.len() - 1].contains('_') && bucket.ends_with('_'));
-        assert_eq!(decode_bucket_folder(&bucket), BucketFolder::Folder(folder.clone()));
+        assert_eq!(
+            decode_bucket_folder(&bucket),
+            BucketFolder::Folder(folder.clone())
+        );
 
         // `_` also stands for `+`: a `~` on a base64 group boundary puts a `+`
         // into the name, so the bucket hides a second reading — the round-trip
         // check picks the one that re-encodes to the bucket.
         let mut plus_name = String::from("plus");
-        while !base64_encode(base.join(&format!("{plus_name}~")).to_str().unwrap().as_bytes())
-            .contains('+')
+        while !base64_encode(
+            base.join(&format!("{plus_name}~"))
+                .to_str()
+                .unwrap()
+                .as_bytes(),
+        )
+        .contains('+')
         {
             plus_name.push('x');
         }
@@ -754,7 +877,10 @@ mod tests {
         std::fs::create_dir_all(&plus).unwrap();
         let plus_bucket = sanitize_workspace_id(plus.to_str().unwrap());
         assert!(plus_bucket.contains('_'));
-        assert_eq!(decode_bucket_folder(&plus_bucket), BucketFolder::Folder(plus.clone()));
+        assert_eq!(
+            decode_bucket_folder(&plus_bucket),
+            BucketFolder::Folder(plus.clone())
+        );
 
         // A path long enough to be cut at 64 characters is no longer decodable:
         // the 48 bytes that survive fall inside a name, not on a directory.
@@ -775,14 +901,19 @@ mod tests {
         // turn one into an unrelated path.
         for (bucket, window) in [
             ("L1VzZXJzL2FwcGxlL0Rlc2t0b3A_", "/Users/apple/Desktop"),
-            ("L1VzZXJzL2FwcGxlL0RvY3VtZW50cy9BSS1QUk9KRUNUL215LWNvZGUtdGVhbXM_", "/Users/apple/Documents/AI-PROJECT/my-code-teams"),
+            (
+                "L1VzZXJzL2FwcGxlL0RvY3VtZW50cy9BSS1QUk9KRUNUL215LWNvZGUtdGVhbXM_",
+                "/Users/apple/Documents/AI-PROJECT/my-code-teams",
+            ),
         ] {
             assert_eq!(sanitize_workspace_id(window), bucket);
             match decode_bucket_folder(bucket) {
                 BucketFolder::Folder(path) => assert_eq!(path, Path::new(window)),
                 // The folder simply is not on this machine.
                 BucketFolder::Unknown => {}
-                BucketFolder::RootlessWindow => panic!("{bucket} must not decode to the filesystem root"),
+                BucketFolder::RootlessWindow => {
+                    panic!("{bucket} must not decode to the filesystem root")
+                }
             }
         }
     }
@@ -798,9 +929,15 @@ mod tests {
 
         // A decodable bucket wins, even when the hook's cwd says otherwise.
         let bucket = sanitize_workspace_id(folder.to_str().unwrap());
-        assert_eq!(decode_bucket_folder(&bucket), BucketFolder::Folder(folder.clone()));
+        assert_eq!(
+            decode_bucket_folder(&bucket),
+            BucketFolder::Folder(folder.clone())
+        );
         std::fs::create_dir_all(base.join(&bucket).join("conversations/conv-1")).unwrap();
-        assert_eq!(resolve_vscode_folder(&[base.clone()], "conv-1", Some(&other)), Some(folder.clone()));
+        assert_eq!(
+            resolve_vscode_folder(&[base.clone()], "conv-1", Some(&other)),
+            Some(folder.clone())
+        );
         // A bucket carrying inner `_` characters (base64 `/` and `=`) decodes too.
         let mut umlaut = String::from("ÿÿÿÿ");
         while base.join(&umlaut).to_str().unwrap().len() % 3 == 0 {
@@ -810,13 +947,22 @@ mod tests {
         std::fs::create_dir_all(&special).unwrap();
         let special_bucket = sanitize_workspace_id(special.to_str().unwrap());
         std::fs::create_dir_all(base.join(&special_bucket).join("conversations/conv-6")).unwrap();
-        assert_eq!(resolve_vscode_folder(&[base.clone()], "conv-6", None), Some(special.clone()));
+        assert_eq!(
+            resolve_vscode_folder(&[base.clone()], "conv-6", None),
+            Some(special.clone())
+        );
         // Roots without the session are skipped; the next root is consulted.
-        assert_eq!(resolve_vscode_folder(&[base.join("nope"), base.clone()], "conv-1", None), Some(folder.clone()));
+        assert_eq!(
+            resolve_vscode_folder(&[base.join("nope"), base.clone()], "conv-1", None),
+            Some(folder.clone())
+        );
 
         // A `/` bucket is a window without a folder: there is nothing to open.
         std::fs::create_dir_all(base.join("Lw__").join("conversations/conv-2")).unwrap();
-        assert_eq!(resolve_vscode_folder(&[base.clone()], "conv-2", Some(&folder)), None);
+        assert_eq!(
+            resolve_vscode_folder(&[base.clone()], "conv-2", Some(&folder)),
+            None
+        );
         assert_eq!(resolve_vscode_folder(&[base.clone()], "conv-2", None), None);
 
         // A bucket cut at 64 characters cannot be decoded, but a cwd that
@@ -826,21 +972,36 @@ mod tests {
         let long_bucket = sanitize_workspace_id(long.to_str().unwrap());
         assert_eq!(decode_bucket_folder(&long_bucket), BucketFolder::Unknown);
         std::fs::create_dir_all(base.join(&long_bucket).join("conversations/conv-3")).unwrap();
-        assert_eq!(resolve_vscode_folder(&[base.clone()], "conv-3", Some(&long)), Some(long.clone()));
+        assert_eq!(
+            resolve_vscode_folder(&[base.clone()], "conv-3", Some(&long)),
+            Some(long.clone())
+        );
         // A cwd from another window is not adopted, and neither is none.
-        assert_eq!(resolve_vscode_folder(&[base.clone()], "conv-3", Some(&folder)), None);
+        assert_eq!(
+            resolve_vscode_folder(&[base.clone()], "conv-3", Some(&folder)),
+            None
+        );
         assert_eq!(resolve_vscode_folder(&[base.clone()], "conv-3", None), None);
 
         // No bucket anywhere: the cwd is the only candidate, and only when it
         // could be a folder at all.
-        assert_eq!(resolve_vscode_folder(&[base.clone()], "conv-4", Some(&folder)), Some(folder.clone()));
+        assert_eq!(
+            resolve_vscode_folder(&[base.clone()], "conv-4", Some(&folder)),
+            Some(folder.clone())
+        );
         for cwd in [None, Some(Path::new("/")), Some(Path::new("relative/path"))] {
             assert_eq!(resolve_vscode_folder(&[base.clone()], "conv-4", cwd), None);
         }
         // A session id that could walk out of the history root is never used.
-        assert_eq!(resolve_vscode_folder(&[base.clone()], "../conv-1", Some(&folder)), None);
+        assert_eq!(
+            resolve_vscode_folder(&[base.clone()], "../conv-1", Some(&folder)),
+            None
+        );
         // A missing root is silent: the cwd fallback still applies.
-        assert_eq!(resolve_vscode_folder(&[base.join("nope")], "conv-1", Some(&folder)), Some(folder.clone()));
+        assert_eq!(
+            resolve_vscode_folder(&[base.join("nope")], "conv-1", Some(&folder)),
+            Some(folder.clone())
+        );
         std::fs::remove_dir_all(&base).ok();
     }
     #[test]
@@ -849,7 +1010,11 @@ mod tests {
         assert_eq!(target.as_str(), "codeg://session/214");
         let encoded = link("codeg://session/task%2Fa%20%3F%23");
         assert_eq!(encoded.path(), "/task%2Fa%20%3F%23");
-        for invalid in ["codeg://session/", "codeg://other/214", "codeg://user@session/214"] {
+        for invalid in [
+            "codeg://session/",
+            "codeg://other/214",
+            "codeg://user@session/214",
+        ] {
             assert!(session_target(invalid).is_err());
         }
     }

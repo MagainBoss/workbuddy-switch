@@ -349,9 +349,9 @@ impl Collector {
             let mut st = db
                 .prepare(&format!("SELECT title FROM {table} WHERE id=?1"))
                 .map_err(|_| "Codeg 会话表不可读")?;
-            if let Ok(Some(title)) = st.query_row([text(&raw["parent_id"])], |r| {
-                r.get::<_, Option<String>>(0)
-            }) {
+            if let Ok(Some(title)) =
+                st.query_row([text(&raw["parent_id"])], |r| r.get::<_, Option<String>>(0))
+            {
                 if !title.trim().is_empty() {
                     meta["parentTitle"] = json!(codeg_title(&title));
                 }
@@ -360,13 +360,34 @@ impl Collector {
         Ok(meta)
     }
     pub fn is_codeg_child_codex(&self, external_id: &str) -> bool {
-        if self.settings["sources"]["codeg"]["enabled"] != true || !self.integration_automatic("codeg") || external_id.is_empty() { return false; }
-        let Ok(db) = open(&self.paths("codeg")) else { return false; };
-        let table = if db.prepare("SELECT id FROM conversation LIMIT 0").is_ok() { "conversation" } else { "conversations" };
+        if self.settings["sources"]["codeg"]["enabled"] != true
+            || !self.integration_automatic("codeg")
+            || external_id.is_empty()
+        {
+            return false;
+        }
+        let Ok(db) = open(&self.paths("codeg")) else {
+            return false;
+        };
+        let table = if db.prepare("SELECT id FROM conversation LIMIT 0").is_ok() {
+            "conversation"
+        } else {
+            "conversations"
+        };
         let id = external_id.strip_prefix("thr_").unwrap_or(external_id);
-        let Ok(mut st) = db.prepare(&format!("SELECT id FROM {table} WHERE external_id IN (?1, ?2) LIMIT 1")) else { return false; };
-        let Ok(sid) = st.query_row(rusqlite::params![id, format!("thr_{id}")], |r| r.get::<_, i64>(0)) else { return false; };
-        let Ok(meta) = self.codeg_metadata(&sid.to_string()) else { return false; };
+        let Ok(mut st) = db.prepare(&format!(
+            "SELECT id FROM {table} WHERE external_id IN (?1, ?2) LIMIT 1"
+        )) else {
+            return false;
+        };
+        let Ok(sid) = st.query_row(rusqlite::params![id, format!("thr_{id}")], |r| {
+            r.get::<_, i64>(0)
+        }) else {
+            return false;
+        };
+        let Ok(meta) = self.codeg_metadata(&sid.to_string()) else {
+            return false;
+        };
         text(&meta["agentType"]).eq_ignore_ascii_case("codex") && meta["isSubagent"] == true
     }
     pub fn ingest_codeg_hook(&mut self, p: &Value) -> bool {
@@ -382,7 +403,11 @@ impl Collector {
             return false;
         }
         let request = matches!(event.as_str(), "question_request" | "permission_request");
-        let known_sid = self.codeg.children.get(&conn).map(|child| child.sid.clone());
+        let known_sid = self
+            .codeg
+            .children
+            .get(&conn)
+            .map(|child| child.sid.clone());
         // A known child costs nothing until it waits for the user: no snapshot,
         // no metadata, no session. Only the end of its turn releases the card.
         if known_sid.is_some() && !request {
@@ -441,7 +466,11 @@ impl Collector {
         };
         if meta["isSubagent"] == true || known_sid.is_some() {
             if text(&meta["agentType"]).eq_ignore_ascii_case("codex") {
-                let external_id = if text(&snap["external_id"]).is_empty() { text(&meta["externalId"]) } else { text(&snap["external_id"]) };
+                let external_id = if text(&snap["external_id"]).is_empty() {
+                    text(&meta["externalId"])
+                } else {
+                    text(&snap["external_id"])
+                };
                 self.hub.hide_codeg_child_codex(&external_id);
             }
             self.codeg.children.entry(conn.clone()).or_default().sid = sid.clone();
@@ -502,7 +531,9 @@ impl Collector {
         }
         let key = format!("codeg:{sid}");
         if self.closed_monitor_sessions.contains(&key) {
-            if matches!(event.as_str(), "turn_complete" | "error") { return true; }
+            if matches!(event.as_str(), "turn_complete" | "error") {
+                return true;
+            }
             self.closed_monitor_sessions.remove(&key);
         }
         let ts = now();
@@ -601,9 +632,13 @@ fn codeg_ask(snap: &Value) -> Value {
 }
 /// Whether a snapshot still carries any pending request.
 fn codeg_pending(snap: &Value) -> bool {
-    ["pending_question", "pending_permission", "pending_plan_approval"]
-        .iter()
-        .any(|key| !snap[*key].is_null())
+    [
+        "pending_question",
+        "pending_permission",
+        "pending_plan_approval",
+    ]
+    .iter()
+    .any(|key| !snap[*key].is_null())
 }
 /// A child title is a raw prompt fragment: collapse its whitespace so the rail
 /// keeps one line, and cap what it has to render.
@@ -639,7 +674,11 @@ impl Collector {
                 continue;
             }
             attempted += 1;
-            let snap = match post(&auth, "acp_get_session_snapshot", json!({"connectionId":conn})) {
+            let snap = match post(
+                &auth,
+                "acp_get_session_snapshot",
+                json!({"connectionId":conn}),
+            ) {
                 Ok(snap) => snap,
                 Err(_) => {
                     failed += 1;
@@ -653,7 +692,11 @@ impl Collector {
             let meta = self.codeg_metadata(&sid).unwrap_or(json!({}));
             if meta["isSubagent"] == true {
                 if text(&meta["agentType"]).eq_ignore_ascii_case("codex") {
-                    let external_id = if text(&snap["external_id"]).is_empty() { text(&meta["externalId"]) } else { text(&snap["external_id"]) };
+                    let external_id = if text(&snap["external_id"]).is_empty() {
+                        text(&meta["externalId"])
+                    } else {
+                        text(&snap["external_id"])
+                    };
                     self.hub.hide_codeg_child_codex(&external_id);
                 }
                 continue;
@@ -771,7 +814,14 @@ impl Collector {
     /// The read-only stream is the only source of the answer and a detached
     /// connection can never be attached again, so it is subscribed in this same
     /// pass — never after the fact.
-    fn codeg_child_wait(&mut self, conn: &str, sid: &str, snap: &Value, meta: &mut Value, p: &Value) {
+    fn codeg_child_wait(
+        &mut self,
+        conn: &str,
+        sid: &str,
+        snap: &Value,
+        meta: &mut Value,
+        p: &Value,
+    ) {
         let ask = codeg_ask(snap);
         let Some(call) = request_id(&ask).map(str::to_owned) else {
             // Without the request id in the snapshot no answer could ever be
@@ -1154,7 +1204,8 @@ mod child_card_tests {
                                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
                             }
                         }
-                        let body: Value = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
+                        let body: Value =
+                            serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
                         let method = head
                             .split_whitespace()
                             .nth(1)
@@ -1178,7 +1229,13 @@ mod child_card_tests {
                     }
                 })
             };
-            Self { port, stop, snapshots, calls, worker: Some(worker) }
+            Self {
+                port,
+                stop,
+                snapshots,
+                calls,
+                worker: Some(worker),
+            }
         }
         fn set(&self, conn: &str, snapshot: Value) {
             self.snapshots.lock().unwrap().insert(conn.into(), snapshot);
@@ -1252,8 +1309,14 @@ mod child_card_tests {
         assert!(!c.hub.sessions.contains_key("codeg:215"));
         let calls = api.calls();
         api.set("child", Value::Null);
-        assert!(c.ingest_hook(&json!({"source":"codeg","connection_id":"child","event":"user_prompt_sent"})));
-        assert_eq!(api.calls(), calls, "a known child never queries the API again");
+        assert!(c.ingest_hook(
+            &json!({"source":"codeg","connection_id":"child","event":"user_prompt_sent"})
+        ));
+        assert_eq!(
+            api.calls(),
+            calls,
+            "a known child never queries the API again"
+        );
         // The request surfaces the card, its parent and the child's stream.
         api.set("child", pending(215, "p1"));
         assert!(c.ingest_hook(&json!({"source":"codeg","connection_id":"child","event":"permission_request","body":"Task"})));
@@ -1265,9 +1328,19 @@ mod child_card_tests {
         assert_eq!(child["cwd"], "/project/test");
         assert_eq!(child["pending"][0]["id"], "p1");
         assert_eq!(child["pending"][0]["text"], "Allow shell?");
-        assert!(c.hub.snapshot()["sessions"].as_array().unwrap().iter().any(|s| s["id"] == "codeg:215"));
-        assert!(c.codeg.streams.contains_key("child"), "the wait subscribes the child stream");
-        assert_eq!(c.hub.sessions["codeg:214"], parent, "the child never changes its parent");
+        assert!(c.hub.snapshot()["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "codeg:215"));
+        assert!(
+            c.codeg.streams.contains_key("child"),
+            "the wait subscribes the child stream"
+        );
+        assert_eq!(
+            c.hub.sessions["codeg:214"], parent,
+            "the child never changes its parent"
+        );
         // The authoritative answer releases both.
         let subscription = c.codeg.streams["child"].subscription.clone();
         assert!(c.ingest_codeg_stream(&json!({"type":"event","connection_id":"child","subscription_id":subscription,"envelope":{"seq":6,"type":"permission_resolved","connection_id":"child","request_id":"p1"}})));
@@ -1299,8 +1372,13 @@ mod child_card_tests {
         let mut c = collector(&home, api.port);
         assert!(c.ingest_hook(&json!({"source":"codeg","connection_id":"child","event":"permission_request","body":"Task"})));
         assert!(c.hub.sessions.contains_key("codeg:215"));
-        assert!(c.ingest_hook(&json!({"source":"codeg","connection_id":"child","event":"turn_complete"})));
-        assert!(!c.hub.sessions.contains_key("codeg:215"), "a child never keeps a done card");
+        assert!(c.ingest_hook(
+            &json!({"source":"codeg","connection_id":"child","event":"turn_complete"})
+        ));
+        assert!(
+            !c.hub.sessions.contains_key("codeg:215"),
+            "a child never keeps a done card"
+        );
         assert!(!c.codeg.streams.contains_key("child"));
         // The finished request cannot come back through a delayed webhook.
         assert!(c.ingest_hook(&json!({"source":"codeg","connection_id":"child","event":"permission_request","body":"Task"})));
@@ -1341,7 +1419,10 @@ mod child_card_tests {
         c.maintain_codeg_webhook().unwrap();
         assert!(!c.hub.sessions.contains_key("codeg:215"));
         assert!(!c.codeg.streams.contains_key("child"));
-        assert!(c.codeg.children.contains_key("child"), "the child stays known");
+        assert!(
+            c.codeg.children.contains_key("child"),
+            "the child stays known"
+        );
         // A fresh request still surfaces after the sweep.
         api.set("child", pending(215, "p2"));
         assert!(c.ingest_hook(&json!({"source":"codeg","connection_id":"child","event":"permission_request","body":"Task"})));
@@ -1379,7 +1460,9 @@ mod child_card_tests {
         // An existing provisional session still ends on its own completion.
         assert!(c.ingest_hook(&json!({"source":"codeg","connection_id":"gone","event":"user_prompt_sent","body":"Task"})));
         assert_eq!(c.hub.sessions["codeg:connection:gone"]["status"], "running");
-        assert!(c.ingest_hook(&json!({"source":"codeg","connection_id":"gone","event":"turn_complete"})));
+        assert!(c.ingest_hook(
+            &json!({"source":"codeg","connection_id":"gone","event":"turn_complete"})
+        ));
         assert_eq!(c.hub.sessions["codeg:connection:gone"]["status"], "done");
     }
 
@@ -1399,7 +1482,11 @@ mod child_card_tests {
         assert_eq!(meta(215)["parentTitle"], "Build feature");
         assert_eq!(meta(219)["parentTitle"], "Build feature");
         assert_eq!(codeg_title(&text(&meta(219)["title"])).chars().count(), 80);
-        assert_eq!(meta(218).get("parentTitle"), None, "a parentless delegate carries no parent title");
+        assert_eq!(
+            meta(218).get("parentTitle"),
+            None,
+            "a parentless delegate carries no parent title"
+        );
     }
 
     /// The Node twin parses a snapshot and a stream envelope with one function,

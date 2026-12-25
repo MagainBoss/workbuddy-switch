@@ -2,10 +2,10 @@
 // 不会跳过 path 依赖，所以在这里显式放行快照自身的告警。
 #![allow(warnings)]
 
-mod hit_test;
-mod integration_folder;
 #[cfg(target_os = "macos")]
 mod background_cursor;
+mod hit_test;
+mod integration_folder;
 #[cfg(target_os = "macos")]
 mod panel;
 mod rail_position;
@@ -116,8 +116,14 @@ async fn collector_request(
 ) -> Result<Value, String> {
     if !matches!(
         command.as_str(),
-        "settings_get" | "settings_set" | "settings_check" | "integrations_get" | "integrations_set"
-            | "custom_integrations_get" | "custom_integrations_set" | "custom_preview"
+        "settings_get"
+            | "settings_set"
+            | "settings_check"
+            | "integrations_get"
+            | "integrations_set"
+            | "custom_integrations_get"
+            | "custom_integrations_set"
+            | "custom_preview"
             | "session_monitor_close"
     ) {
         return Err("不支持的命令".into());
@@ -270,14 +276,20 @@ struct MoveWatch {
 }
 impl MoveWatch {
     fn new() -> Self {
-        Self { last: AtomicU64::new(0), checked: AtomicU64::new(0) }
+        Self {
+            last: AtomicU64::new(0),
+            checked: AtomicU64::new(0),
+        }
     }
     fn touch(&self) {
         self.last.store(now_ms(), Ordering::Release);
     }
 }
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 pub fn init(config: Config) -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::new("agent-studio")
@@ -287,10 +299,17 @@ pub fn init(config: Config) -> tauri::plugin::TauriPlugin<tauri::Wry> {
                 let mut previous = None;
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(500));
-                    let (Ok(visible), Ok(minimized)) = (window.is_visible(), window.is_minimized()) else { break; };
+                    let (Ok(visible), Ok(minimized)) = (window.is_visible(), window.is_minimized())
+                    else {
+                        break;
+                    };
                     let active = visible && !minimized;
                     if previous != Some(active) {
-                        let _ = window.emit_to(window.label(), "agent-studio-window-active", serde_json::json!({"label":window.label(),"active":active}));
+                        let _ = window.emit_to(
+                            window.label(),
+                            "agent-studio-window-active",
+                            serde_json::json!({"label":window.label(),"active":active}),
+                        );
                         previous = Some(active);
                     }
                 }

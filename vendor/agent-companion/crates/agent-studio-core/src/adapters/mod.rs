@@ -1,6 +1,6 @@
 mod codeg;
 mod codeg_stream;
-pub use codeg::{CodegHooks, CODEG_EVENTS, merge_codeg_webhooks};
+pub use codeg::{merge_codeg_webhooks, CodegHooks, CODEG_EVENTS};
 mod codex;
 pub mod custom;
 mod ide;
@@ -9,13 +9,16 @@ pub use ide::{
     CODEBUDDY_IDE_HOOK_EVENTS,
 };
 mod workbuddy;
-pub use workbuddy::{
-    merge_workbuddy_hooks, workbuddy_edition, workbuddy_settings_files, WORKBUDDY_HOOK_EVENTS,
-};
 use crate::{atomic_json, hub::Hub, now, settings, text};
 use rusqlite::{types::ValueRef, Connection, OpenFlags};
 use serde_json::{json, Value};
-use std::{collections::{HashMap, HashSet}, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
+pub use workbuddy::{
+    merge_workbuddy_hooks, workbuddy_edition, workbuddy_settings_files, WORKBUDDY_HOOK_EVENTS,
+};
 pub fn query(db: &Connection, sql: &str) -> Result<Vec<Value>, String> {
     let mut st = db
         .prepare(sql)
@@ -100,9 +103,16 @@ impl Collector {
         let integrations = match std::fs::read(home.join(".agent-studio/integrations.json")) {
             Ok(bytes) => {
                 let v: Value = serde_json::from_slice(&bytes).map_err(|_| "接入策略无效")?;
-                if !v.is_object() || v.as_object().unwrap().iter().any(|(k,v)| !settings::SOURCES.contains(&k.as_str()) || !v.is_boolean()) { return Err("接入策略无效".into()); }
+                if !v.is_object()
+                    || v.as_object()
+                        .unwrap()
+                        .iter()
+                        .any(|(k, v)| !settings::SOURCES.contains(&k.as_str()) || !v.is_boolean())
+                {
+                    return Err("接入策略无效".into());
+                }
                 v
-            },
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
             Err(e) => return Err(e.to_string()),
         };
@@ -139,8 +149,20 @@ impl Collector {
     pub fn poll(&mut self) {
         for id in settings::SOURCES {
             if id == "codeg" {
-                if let Err(e)=self.maintain_codeg_webhook(){ self.hub.health(id, if self.settings["sources"][id]["enabled"]==true {"error"}else{"disabled"}, &e); }
-                if self.settings["sources"][id]["enabled"] != true { self.hub.health(id,"disabled","已关闭监听"); }
+                if let Err(e) = self.maintain_codeg_webhook() {
+                    self.hub.health(
+                        id,
+                        if self.settings["sources"][id]["enabled"] == true {
+                            "error"
+                        } else {
+                            "disabled"
+                        },
+                        &e,
+                    );
+                }
+                if self.settings["sources"][id]["enabled"] != true {
+                    self.hub.health(id, "disabled", "已关闭监听");
+                }
                 continue;
             }
             if self.settings["sources"][id]["enabled"] != true {
@@ -159,16 +181,29 @@ impl Collector {
         self.hub.ready = true;
         self.poll_custom();
         if self.settings["sources"]["codex"]["enabled"] == true {
-            let previous_viewed: HashMap<String, Value> = self.hub.sessions.iter()
+            let previous_viewed: HashMap<String, Value> = self
+                .hub
+                .sessions
+                .iter()
                 .filter(|(_, s)| s["source"] == "codex")
-                .map(|(id, s)| (id.clone(), s["viewedRoundId"].clone())).collect();
+                .map(|(id, s)| (id.clone(), s["viewedRoundId"].clone()))
+                .collect();
             let file = self.paths("codex")[0].join(".codex-global-state.json");
             self.codex_read_state.poll(&file, &mut self.hub, now());
-            let changed: Vec<String> = self.hub.sessions.iter()
-                .filter(|(id, s)| s["source"] == "codex" && !s["viewedRoundId"].is_null()
-                    && previous_viewed.get(*id) != Some(&s["viewedRoundId"]))
-                .map(|(_, s)| text(&s["sessionId"])).collect();
-            for sid in changed { self.save_codex_recovery(&sid); }
+            let changed: Vec<String> = self
+                .hub
+                .sessions
+                .iter()
+                .filter(|(id, s)| {
+                    s["source"] == "codex"
+                        && !s["viewedRoundId"].is_null()
+                        && previous_viewed.get(*id) != Some(&s["viewedRoundId"])
+                })
+                .map(|(_, s)| text(&s["sessionId"]))
+                .collect();
+            for sid in changed {
+                self.save_codex_recovery(&sid);
+            }
         } else {
             self.codex_read_state = Default::default();
         }
@@ -176,21 +211,38 @@ impl Collector {
     pub fn request(&mut self, command: &str, payload: &Value) -> Result<Value, String> {
         match command {
             "session_monitor_close" => {
-                let source = payload["source"].as_str().filter(|s|
-                    settings::SOURCES.contains(s) || crate::custom::parse_source(s).is_some())
+                let source = payload["source"]
+                    .as_str()
+                    .filter(|s| {
+                        settings::SOURCES.contains(s) || crate::custom::parse_source(s).is_some()
+                    })
                     .ok_or("无效 Agent 来源")?;
-                let sid = payload["sessionId"].as_str().filter(|s| !s.is_empty()).ok_or("无效会话 ID")?;
-                let round = payload["roundId"].as_str().filter(|s| !s.is_empty()).ok_or("无效轮次 ID")?;
+                let sid = payload["sessionId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("无效会话 ID")?;
+                let round = payload["roundId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("无效轮次 ID")?;
                 let id = format!("{source}:{sid}");
-                if self.hub.sessions.get(&id).is_none_or(|session|
-                    session["source"] != source || session["sessionId"] != sid || session["roundId"] != round)
-                {
+                if self.hub.sessions.get(&id).is_none_or(|session| {
+                    session["source"] != source
+                        || session["sessionId"] != sid
+                        || session["roundId"] != round
+                }) {
                     return Ok(json!({"closed":false}));
                 }
                 if source == "codex" {
                     // Commit removal under the same lock used by offline Hooks before
                     // clearing memory. A failed write must leave the avatar intact.
-                    if !crate::codex_recovery::remove_round(&self.home, &self.settings, &self.integrations, sid, round)? {
+                    if !crate::codex_recovery::remove_round(
+                        &self.home,
+                        &self.settings,
+                        &self.integrations,
+                        sid,
+                        round,
+                    )? {
                         return Ok(json!({"closed":false}));
                     }
                     self.live.remove(sid);
@@ -202,9 +254,13 @@ impl Collector {
                     self.custom_engine.forget(&id);
                 }
                 self.hub.sessions.remove(&id);
-                self.hub.events.retain(|event| event["sessionId"] != id || event["roundId"] != round);
+                self.hub
+                    .events
+                    .retain(|event| event["sessionId"] != id || event["roundId"] != round);
                 if matches!(source, "workbuddy" | "codeg") {
-                    if self.closed_monitor_sessions.len() >= 512 { self.closed_monitor_sessions.clear(); }
+                    if self.closed_monitor_sessions.len() >= 512 {
+                        self.closed_monitor_sessions.clear();
+                    }
                     self.closed_monitor_sessions.insert(id);
                 }
                 Ok(json!({"closed":true}))
@@ -225,10 +281,10 @@ impl Collector {
                         if id == "codeg" {
                             // Unregister against the old path before switching configuration.
                             self.stop_codeg_webhook();
-                            let url=self.codeg.url.clone();
-                            let sink=self.codeg.stream_sink.clone();
-                            self.codeg=Default::default();
-                            self.codeg.stream_sink=sink;
+                            let url = self.codeg.url.clone();
+                            let sink = self.codeg.stream_sink.clone();
+                            self.codeg = Default::default();
+                            self.codeg.stream_sink = sink;
                             self.configure_codeg_webhook(url);
                         }
                         if id == "codex" {
@@ -293,7 +349,9 @@ impl Collector {
             _ => None,
         }
     }
-    pub fn integration_automatic(&self, source: &str) -> bool { self.integrations[source] != false }
+    pub fn integration_automatic(&self, source: &str) -> bool {
+        self.integrations[source] != false
+    }
     pub fn set_integration_automatic(&mut self, source: &str, enabled: bool) -> Result<(), String> {
         let mut next = self.integrations.clone();
         next[source] = json!(enabled);
@@ -308,9 +366,21 @@ impl Collector {
     }
     pub fn ingest_hook(&mut self, p: &Value) -> bool {
         let source = hook_agent(p).to_string();
-        if !self.integration_automatic(&source) { return false; }
-        if source == "codex" && matches!(p["hook_event_name"].as_str().or_else(|| p["hookEventName"].as_str()), Some("SessionStart" | "UserPromptSubmit")) {
-            let sid = p["session_id"].as_str().or_else(||p["sessionId"].as_str()).unwrap_or("");
+        if !self.integration_automatic(&source) {
+            return false;
+        }
+        if source == "codex"
+            && matches!(
+                p["hook_event_name"]
+                    .as_str()
+                    .or_else(|| p["hookEventName"].as_str()),
+                Some("SessionStart" | "UserPromptSubmit")
+            )
+        {
+            let sid = p["session_id"]
+                .as_str()
+                .or_else(|| p["sessionId"].as_str())
+                .unwrap_or("");
             if self.is_codeg_child_codex(sid) {
                 self.hub.hide_codeg_child_codex(sid);
                 crate::codex_recovery::remove(&self.home, &self.settings, &self.integrations, sid);
@@ -323,7 +393,9 @@ impl Collector {
             "codeg" => self.ingest_codeg_hook(p),
             _ => false,
         };
-        if accepted { self.last_hook_at.insert(source, now()); }
+        if accepted {
+            self.last_hook_at.insert(source, now());
+        }
         accepted
     }
 }

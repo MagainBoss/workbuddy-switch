@@ -159,9 +159,11 @@ fn main() {
             let mut diagnostics = Vec::new();
             for step in sequence["payloads"].as_array().unwrap() {
                 let template =
-                    custom::Template::parse(&templates[step["template"].as_str().unwrap()]).unwrap();
+                    custom::Template::parse(&templates[step["template"].as_str().unwrap()])
+                        .unwrap();
                 let outcome = engine.apply(&template, &step["payload"], 1_700_000_000_000);
-                diagnostics.push(json!({"outcome": outcome.kind.label(), "reason": outcome.reason}));
+                diagnostics
+                    .push(json!({"outcome": outcome.kind.label(), "reason": outcome.reason}));
                 for event in &outcome.events {
                     hub.ingest(event.clone());
                 }

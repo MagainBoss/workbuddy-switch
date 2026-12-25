@@ -48,7 +48,13 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn accepted(action: Action, raw_event: &str, session_id: &str, round_id: &str, events: Vec<Value>) -> Self {
+    fn accepted(
+        action: Action,
+        raw_event: &str,
+        session_id: &str,
+        round_id: &str,
+        events: Vec<Value>,
+    ) -> Self {
         Self {
             kind: OutcomeKind::Accepted,
             action: Some(action.label()),
@@ -207,7 +213,9 @@ impl Engine {
         }
         self.sessions.insert(key, state);
         while self.sessions.len() > SESSIONS_MAX {
-            let Some(old) = self.order.pop_front() else { break };
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
             self.sessions.remove(&old);
         }
     }
@@ -276,19 +284,41 @@ impl Engine {
         ) {
             Ok(Some(value)) => value,
             Ok(None) => {
-                return Outcome::rejected("missing_session_id", "/mapping/sessionId", "载荷中缺少会话 ID")
+                return Outcome::rejected(
+                    "missing_session_id",
+                    "/mapping/sessionId",
+                    "载荷中缺少会话 ID",
+                )
             }
             Err(outcome) => return outcome.with_event(Some(&raw_event), None),
         };
-        let round_id = match id_field(raw, template.mapping.round_id.as_ref(), ID_FIELD_MAX, "roundId", "字段类型无效") {
+        let round_id = match id_field(
+            raw,
+            template.mapping.round_id.as_ref(),
+            ID_FIELD_MAX,
+            "roundId",
+            "字段类型无效",
+        ) {
             Ok(value) => value,
             Err(outcome) => return outcome.with_event(Some(&raw_event), Some(&session_id)),
         };
-        let event_id = match id_field(raw, template.mapping.event_id.as_ref(), EVENT_ID_MAX, "eventId", "字段类型无效") {
+        let event_id = match id_field(
+            raw,
+            template.mapping.event_id.as_ref(),
+            EVENT_ID_MAX,
+            "eventId",
+            "字段类型无效",
+        ) {
             Ok(value) => value,
             Err(outcome) => return outcome.with_event(Some(&raw_event), Some(&session_id)),
         };
-        let request_id = match id_field(raw, template.mapping.request_id.as_ref(), ID_FIELD_MAX, "requestId", "字段类型无效") {
+        let request_id = match id_field(
+            raw,
+            template.mapping.request_id.as_ref(),
+            ID_FIELD_MAX,
+            "requestId",
+            "字段类型无效",
+        ) {
             Ok(value) => value,
             Err(outcome) => return outcome.with_event(Some(&raw_event), Some(&session_id)),
         };
@@ -400,7 +430,9 @@ impl Engine {
                 let round = state.round.clone();
                 let events = match action {
                     Action::Wait(reason) => {
-                        let call_id = request_id.clone().unwrap_or_else(|| WAIT_CALL_ID.to_owned());
+                        let call_id = request_id
+                            .clone()
+                            .unwrap_or_else(|| WAIT_CALL_ID.to_owned());
                         state.push_pending(&call_id);
                         vec![standard_event(
                             template,
@@ -419,7 +451,9 @@ impl Engine {
                         )]
                     }
                     Action::Resume => {
-                        let call_id = request_id.clone().unwrap_or_else(|| WAIT_CALL_ID.to_owned());
+                        let call_id = request_id
+                            .clone()
+                            .unwrap_or_else(|| WAIT_CALL_ID.to_owned());
                         if !state.take_pending(&call_id) {
                             return Outcome::ignored(
                                 action,
@@ -528,7 +562,11 @@ fn required_event(raw: &Value, pointer_text: &str) -> Result<String, Outcome> {
                 ));
             }
             if text.chars().count() > EVENT_NAME_MAX {
-                return Err(Outcome::rejected("too_long", "/mapping/event", "字段超出长度上限"));
+                return Err(Outcome::rejected(
+                    "too_long",
+                    "/mapping/event",
+                    "字段超出长度上限",
+                ));
             }
             Ok(text.clone())
         }
