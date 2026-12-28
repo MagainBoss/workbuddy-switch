@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 
-import { buildCreditExpirySchedule, type CreditExpirySchedule } from "./credit-expiry-schedule";
+import {
+  buildCreditExpirySchedule,
+  type CreditExpiryResource,
+  type CreditExpirySchedule,
+} from "./credit-expiry-schedule";
 import type { CreditResource } from "./types";
 
 /** 资源包工厂：只写关心的字段，其余填合法默认值，避免用例被无关字段噪声淹没。 */
-function resource(overrides: Partial<CreditResource> = {}): CreditResource {
+function resource(overrides: Partial<CreditExpiryResource> = {}): CreditExpiryResource {
   return {
     packageCode: "TCACA_code_009_0XmEQc2xOf",
     packageName: "购买积分",
@@ -70,7 +74,7 @@ describe("buildCreditExpirySchedule 按到期日归集", () => {
     );
 
     const day = findDay(schedule, localKey(2024, 5, 12));
-    expect(day).toEqual({ date: localKey(2024, 5, 12), credits: 50.5, packages: 2 });
+    expect(day).toEqual({ date: localKey(2024, 5, 12), credits: 50.5, packages: 2, accounts: [] });
     expect(schedule.total).toBe(50.5);
     expect(schedule.packageCount).toBe(2);
   });
@@ -91,6 +95,7 @@ describe("buildCreditExpirySchedule 按到期日归集", () => {
       date: localKey(2024, 5, 15),
       credits: 9.75,
       packages: 3,
+      accounts: [],
     });
     expect(schedule.days.filter((point) => point.credits > 0)).toHaveLength(1);
     expect(schedule.packageCount).toBe(3);
@@ -131,6 +136,7 @@ describe("buildCreditExpirySchedule 过滤规则", () => {
       date: localKey(2024, 5, 11),
       credits: 0,
       packages: 0,
+      accounts: [],
     });
     expect(schedule.total).toBe(12);
     expect(schedule.packageCount).toBe(1);
@@ -269,7 +275,7 @@ describe("buildCreditExpirySchedule 边界", () => {
   it("expireAt === now 视为未到期，归入今天", () => {
     const schedule = buildCreditExpirySchedule([resource({ remaining: 9, expireAt: NOW })], 7, NOW);
 
-    expect(findDay(schedule, TODAY)).toEqual({ date: TODAY, credits: 9, packages: 1 });
+    expect(findDay(schedule, TODAY)).toEqual({ date: TODAY, credits: 9, packages: 1, accounts: [] });
     expect(schedule.total).toBe(9);
     expect(schedule.nextExpireAt).toBe(NOW);
   });
@@ -480,5 +486,74 @@ describe("buildCreditExpirySchedule 无关字段与确定性", () => {
     // 不修改入参
     expect(resources[0].remaining).toBe(2.5);
     expect(resources[1].expireAt).toBe(localTs(2024, 5, 11, 2, 0));
+  });
+});
+
+describe("buildCreditExpirySchedule 按账号拆分", () => {
+  it("同一天到期的资源包按账号汇总积分与包数，并按积分降序排列", () => {
+    const expireAt = localTs(2024, 5, 12, 9, 0);
+    const schedule = buildCreditExpirySchedule(
+      [
+        resource({ remaining: 4, expireAt, accountId: "acct-a", accountName: "账号 A" }),
+        resource({ remaining: 13, expireAt, accountId: "acct-b", accountName: "账号 B" }),
+        resource({ remaining: 6, expireAt, accountId: "acct-b", accountName: "账号 B" }),
+        resource({ remaining: 5, expireAt, accountId: "acct-c", accountName: "账号 C" }),
+      ],
+      30,
+      NOW,
+    );
+
+    const day = findDay(schedule, localKey(2024, 5, 12));
+    expect(day?.credits).toBe(28);
+    expect(day?.packages).toBe(4);
+    expect(day?.accounts).toEqual([
+      { accountId: "acct-b", accountName: "账号 B", credits: 19, packages: 2 },
+      { accountId: "acct-c", accountName: "账号 C", credits: 5, packages: 1 },
+      { accountId: "acct-a", accountName: "账号 A", credits: 4, packages: 1 },
+    ]);
+  });
+
+  it("积分相同时按账号名升序稳定排列；缺少名称时回退 accountId", () => {
+    const expireAt = localTs(2024, 5, 13, 9, 0);
+    const schedule = buildCreditExpirySchedule(
+      [
+        resource({ remaining: 5, expireAt, accountId: "acct-beta", accountName: "beta" }),
+        resource({ remaining: 5, expireAt, accountId: "acct-alpha", accountName: "alpha" }),
+        resource({ remaining: 5, expireAt, accountId: "gamma" }),
+      ],
+      30,
+      NOW,
+    );
+
+    const accounts = findDay(schedule, localKey(2024, 5, 13))?.accounts ?? [];
+    expect(accounts.map((item) => item.accountName)).toEqual(["alpha", "beta", "gamma"]);
+  });
+
+  it("被过滤掉的资源包不计入账号拆分", () => {
+    const expireAt = localTs(2024, 5, 12, 9, 0);
+    const schedule = buildCreditExpirySchedule(
+      [
+        resource({ remaining: 0, expireAt, accountId: "acct-a", accountName: "账号 A" }),
+        resource({ remaining: 5, expireAt: NOW - 1, accountId: "acct-a", accountName: "账号 A" }),
+        resource({ remaining: 7, expireAt, expired: true, accountId: "acct-a", accountName: "账号 A" }),
+        resource({ remaining: 3, expireAt, accountId: "acct-b", accountName: "账号 B" }),
+      ],
+      30,
+      NOW,
+    );
+
+    expect(findDay(schedule, localKey(2024, 5, 12))?.accounts).toEqual([
+      { accountId: "acct-b", accountName: "账号 B", credits: 3, packages: 1 },
+    ]);
+  });
+
+  it("无到期的日期账号列表为空", () => {
+    const schedule = buildCreditExpirySchedule(
+      [resource({ remaining: 3, expireAt: localTs(2024, 5, 12, 9, 0), accountId: "acct-a", accountName: "账号 A" })],
+      7,
+      NOW,
+    );
+
+    expect(findDay(schedule, TODAY)?.accounts).toEqual([]);
   });
 });

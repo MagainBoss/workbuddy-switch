@@ -6,6 +6,25 @@ import type { CreditResource } from "./types";
  * 资源包各自带到期时间，「剩余积分」会随到期瞬间整体失效，因此按自然日归集比
  * 汇总成一个月度总额更有决策价值：用户能看到「哪一天会掉多少积分」。
  */
+/**
+ * 带账号归属的资源包。调用方在汇总多账号资源包时注入账号信息，
+ * 用于在日程里还原「当天到期的积分分别属于哪些账号」。
+ */
+export interface CreditExpiryResource extends CreditResource {
+  accountId?: string | null;
+  accountName?: string | null;
+}
+
+/** 某一天内按账号拆分的到期积分。 */
+export interface CreditExpiryAccountBreakdown {
+  accountId: string;
+  accountName: string;
+  /** 该账号当天到期的剩余积分合计 */
+  credits: number;
+  /** 该账号当天到期的资源包个数 */
+  packages: number;
+}
+
 export interface CreditExpiryDay {
   /** 本地日期 YYYY-MM-DD */
   date: string;
@@ -13,6 +32,8 @@ export interface CreditExpiryDay {
   credits: number;
   /** 当天到期的资源包个数 */
   packages: number;
+  /** 当天到期的积分按账号拆分，按积分降序排列；资源包未带账号信息时为空 */
+  accounts: CreditExpiryAccountBreakdown[];
 }
 
 export interface CreditExpirySchedule {
@@ -46,7 +67,7 @@ function startOfLocalDay(ts: number): number {
  * 且未被后端标记为已到期。纯函数，无副作用，`now` 可注入便于测试。
  */
 export function buildCreditExpirySchedule(
-  resources: readonly CreditResource[],
+  resources: readonly CreditExpiryResource[],
   rangeDays: number,
   now: number = Date.now(),
 ): CreditExpirySchedule {
@@ -56,13 +77,15 @@ export function buildCreditExpirySchedule(
 
   // 逐日 key 用 setDate 递增，避免夏令时下「24h 定长」导致的日期漂移
   const days: CreditExpiryDay[] = [];
+  const accountsByDay: Map<string, CreditExpiryAccountBreakdown>[] = [];
   const dayIndexByKey = new Map<string, number>();
   for (let offset = 0; offset < windowDays; offset += 1) {
     const date = new Date(windowStart);
     date.setDate(date.getDate() + offset);
     const key = localDateKey(date);
     dayIndexByKey.set(key, days.length);
-    days.push({ date: key, credits: 0, packages: 0 });
+    days.push({ date: key, credits: 0, packages: 0, accounts: [] });
+    accountsByDay.push(new Map());
   }
 
   let total = 0;
@@ -88,6 +111,28 @@ export function buildCreditExpirySchedule(
     day.packages += 1;
     total += remaining;
     packageCount += 1;
+
+    if (resource.accountId) {
+      const breakdown = accountsByDay[index];
+      const entry = breakdown.get(resource.accountId) ?? {
+        accountId: resource.accountId,
+        accountName: resource.accountName || resource.accountId,
+        credits: 0,
+        packages: 0,
+      };
+      entry.credits += remaining;
+      entry.packages += 1;
+      breakdown.set(resource.accountId, entry);
+    }
+  }
+
+  for (const day of days) {
+    const index = dayIndexByKey.get(day.date);
+    if (index === undefined) continue;
+    day.accounts = [...accountsByDay[index].values()].sort(
+      (left, right) =>
+        right.credits - left.credits || left.accountName.localeCompare(right.accountName),
+    );
   }
 
   return { days, total, packageCount, nextExpireAt };

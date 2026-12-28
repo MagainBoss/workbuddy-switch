@@ -35,7 +35,11 @@ import {
 } from "@/components/ui/chart";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import * as api from "@/lib/api";
-import { buildCreditExpirySchedule } from "@/lib/credit-expiry-schedule";
+import {
+  buildCreditExpirySchedule,
+  type CreditExpiryDay,
+  type CreditExpiryResource,
+} from "@/lib/credit-expiry-schedule";
 import { creditResourceName } from "@/lib/credit-package-names";
 import { getStackedSegmentVisualLayout } from "@/lib/stacked-bar-visuals";
 import type {
@@ -44,7 +48,6 @@ import type {
   CreditOfficialUsageAccount,
   CreditOfficialUsageModel,
   CreditOfficialUsageRequest,
-  CreditResource,
   CreditStatsAccount,
   CreditStatsDailyPoint,
   CreditStatsEvent,
@@ -1062,6 +1065,50 @@ const EXPIRY_CHART_CONFIG: ChartConfig = {
   expiring: { label: "到期积分", color: "var(--data-series-amber)" },
 };
 
+/** 到期柱状图 tooltip：除当日合计外，按账号列出各账号当天到期的积分。 */
+function CreditExpiryTooltipContent({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: Array<{ payload?: CreditExpiryDay }>;
+}) {
+  if (!active || !payload?.length) return null;
+  const point = payload[0]?.payload;
+  if (!point) return null;
+
+  return (
+    <div className="grid max-w-[16rem] min-w-[10rem] gap-2 rounded-lg border border-border/50 bg-background px-3 py-2.5 text-xs shadow-xl">
+      <div className="font-medium text-foreground">{formatChartDate(point.date)} 到期</div>
+      <div className="flex items-center justify-between gap-3 border-b border-border/60 pb-1.5">
+        <span className="text-muted-foreground">到期积分</span>
+        <span className="whitespace-nowrap font-mono font-semibold tabular-nums text-foreground">
+          {formatCredits(point.credits)}
+        </span>
+      </div>
+      {point.accounts.length > 0 && (
+        <div className="grid max-h-48 gap-1.5 overflow-y-auto">
+          {point.accounts.map((account) => (
+            <div key={account.accountId} className="flex items-center gap-2">
+              <span
+                className="size-2 shrink-0 rounded-[2px]"
+                style={{ backgroundColor: "var(--data-series-amber)" }}
+                aria-hidden="true"
+              />
+              <span className="min-w-0 flex-1 truncate text-muted-foreground" title={account.accountName}>
+                {account.accountName}
+              </span>
+              <span className="shrink-0 whitespace-nowrap font-mono font-medium tabular-nums text-foreground">
+                {formatCredits(account.credits)}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /**
  * 「每日到期积分」卡片：按资源包到期日汇总剩余积分。
  * 数据全部来自已有的 creditMap，不新增接口，也不依赖官方用量是否可用。
@@ -1093,7 +1140,7 @@ function CreditExpiryScheduleCard({
     ? accounts.filter((account) => account.accountId === effectiveFilter)
     : accounts;
 
-  const resources: CreditResource[] = [];
+  const resources: CreditExpiryResource[] = [];
   let updatedAt: number | null = null;
   let hasCreditEntry = false;
   let hasOkCredit = false;
@@ -1105,7 +1152,14 @@ function CreditExpiryScheduleCard({
     hasCreditEntry = true;
     if (!credit.ok) continue;
     hasOkCredit = true;
-    resources.push(...(credit.resources ?? []));
+    // 每个资源包标注所属账号，供 tooltip 按账号拆分到期积分
+    resources.push(
+      ...(credit.resources ?? []).map((resource) => ({
+        ...resource,
+        accountId: account.accountId,
+        accountName: accountLabel(account),
+      })),
+    );
     if (typeof credit.updatedAt === "number" && (updatedAt === null || credit.updatedAt > updatedAt)) {
       updatedAt = credit.updatedAt;
     }
@@ -1159,14 +1213,7 @@ function CreditExpiryScheduleCard({
             <YAxis tickLine={false} axisLine={false} width={42} tickFormatter={(value) => formatCredits(value)} />
             <ChartTooltip
               cursor={{ fill: "var(--muted)", opacity: 0.4 }}
-              content={
-                <ChartTooltipContent
-                  labelFormatter={(_, payload) => {
-                    const item = Array.isArray(payload) ? payload[0] : payload;
-                    return `${formatChartDate(String(item?.payload?.date ?? ""))} 到期`;
-                  }}
-                />
-              }
+              content={<CreditExpiryTooltipContent />}
             />
             <Bar
               dataKey="credits"
