@@ -175,9 +175,8 @@ fn looks_like_workbuddy_home(dir: &Path) -> bool {
     dir.is_dir() && (dir.join("settings.json").exists() || dir.join("workbuddy.db").exists())
 }
 
-fn config_dir_from_env(name: &str, home: &Path) -> Option<PathBuf> {
-    let raw = std::env::var(name).ok()?;
-    let raw = raw.trim();
+fn config_dir_from_value(raw: Option<&str>, home: &Path) -> Option<PathBuf> {
+    let raw = raw?.trim();
     if raw.is_empty() {
         return None;
     }
@@ -191,17 +190,34 @@ fn config_dir_from_env(name: &str, home: &Path) -> Option<PathBuf> {
     expanded.is_absolute().then_some(expanded)
 }
 
-fn workbuddy_config_dirs(home: &Path) -> (PathBuf, PathBuf) {
-    let international = config_dir_from_env("WORKBUDDY_AI_CONFIG_DIR", home)
-        .unwrap_or_else(|| home.join(".workbuddy-ai"));
-    let domestic = config_dir_from_env("WORKBUDDY_CONFIG_DIR", home)
-        .unwrap_or_else(|| home.join(".workbuddy"));
+/// 与官方客户端 `resolveWorkbuddyConfigDir` 一致：CN / AI 都按
+/// `WORKBUDDY_CONFIG_DIR` → `CODEBUDDY_CONFIG_DIR` 解析重定向（客户端不读
+/// `WORKBUDDY_AI_CONFIG_DIR`），未设置时分别回落 `~/.workbuddy-ai` / `~/.workbuddy`。
+/// 共享变量设置后两档指向同一目录，返回二元组保持调用方签名不变。
+fn workbuddy_config_dirs_from(
+    home: &Path,
+    wb_env: Option<&str>,
+    cb_env: Option<&str>,
+) -> (PathBuf, PathBuf) {
+    let shared =
+        config_dir_from_value(wb_env, home).or_else(|| config_dir_from_value(cb_env, home));
+    let international = shared.clone().unwrap_or_else(|| home.join(".workbuddy-ai"));
+    let domestic = shared.unwrap_or_else(|| home.join(".workbuddy"));
     (international, domestic)
 }
 
-/// International WorkBuddy AI uses `~/.workbuddy-ai`; the China desktop app uses `~/.workbuddy`.
-/// Both are live products, so hooks are installed independently when that edition is present.
-pub fn workbuddy_settings_files(home: &Path, custom: &str) -> Vec<PathBuf> {
+fn workbuddy_config_dirs(home: &Path) -> (PathBuf, PathBuf) {
+    let wb = std::env::var("WORKBUDDY_CONFIG_DIR").ok();
+    let cb = std::env::var("CODEBUDDY_CONFIG_DIR").ok();
+    workbuddy_config_dirs_from(home, wb.as_deref(), cb.as_deref())
+}
+
+fn workbuddy_settings_files_from(
+    home: &Path,
+    custom: &str,
+    wb_env: Option<&str>,
+    cb_env: Option<&str>,
+) -> Vec<PathBuf> {
     if !custom.is_empty() {
         let dir = if let Some(rest) = custom.strip_prefix("~/") {
             home.join(rest)
@@ -214,15 +230,24 @@ pub fn workbuddy_settings_files(home: &Path, custom: &str) -> Vec<PathBuf> {
             .unwrap_or_default();
     }
     let mut files = Vec::new();
-    let (international, domestic) = workbuddy_config_dirs(home);
+    let (international, domestic) = workbuddy_config_dirs_from(home, wb_env, cb_env);
     if international.is_dir() || international.join("settings.json").exists() {
-        files.push(settings_json(international));
+        files.push(settings_json(international.clone()));
     }
     // A bare `~/.workbuddy` may only hold toolchain binaries for the international app.
-    if looks_like_workbuddy_home(&domestic) {
+    // 共享目录（international == domestic）时上面已按存在性收集过，不重复 push 同一 settings.json。
+    if international != domestic && looks_like_workbuddy_home(&domestic) {
         files.push(settings_json(domestic));
     }
     files
+}
+
+/// International WorkBuddy AI uses `~/.workbuddy-ai`; the China desktop app uses `~/.workbuddy`.
+/// Both are live products, so hooks are installed independently when that edition is present.
+pub fn workbuddy_settings_files(home: &Path, custom: &str) -> Vec<PathBuf> {
+    let wb = std::env::var("WORKBUDDY_CONFIG_DIR").ok();
+    let cb = std::env::var("CODEBUDDY_CONFIG_DIR").ok();
+    workbuddy_settings_files_from(home, custom, wb.as_deref(), cb.as_deref())
 }
 
 pub fn workbuddy_edition(settings_file: &Path) -> &'static str {
@@ -567,7 +592,10 @@ impl Collector {
         self.workbuddy_log_watch.last_scan = time;
         let mut files = Vec::new();
         let (international, domestic) = workbuddy_config_dirs(&self.home);
-        for root in [international.join("logs"), domestic.join("logs")] {
+        let mut roots = vec![international.join("logs"), domestic.join("logs")];
+        roots.sort();
+        roots.dedup();
+        for root in roots {
             collect_log_files(&root, &mut files);
         }
         let prime_only = !self.workbuddy_log_watch.primed;
@@ -739,6 +767,43 @@ mod approval_log_tests {
             "sdk/conversations 下的 .log.1 必须被收集: {files:?}"
         );
         assert!(files.iter().any(|path| path == &plain));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workbuddy_config_dirs_follow_client_env_priority_and_dedupe_settings() {
+        let root = std::env::temp_dir().join(format!("wb-config-dirs-test-{}", std::process::id()));
+        let home = root.join("home");
+        let shared = root.join("shared-config");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("settings.json"), "{}").unwrap();
+
+        // 客户端不认 WORKBUDDY_AI_CONFIG_DIR：传了也不生效，回落各自默认目录。
+        let (intl, dom) = workbuddy_config_dirs_from(&home, None, None);
+        assert_eq!(intl, home.join(".workbuddy-ai"));
+        assert_eq!(dom, home.join(".workbuddy"));
+
+        // WORKBUDDY_CONFIG_DIR 优先于 CODEBUDDY_CONFIG_DIR，两档共用同一目录。
+        let (intl, dom) = workbuddy_config_dirs_from(
+            &home,
+            Some(shared.to_str().unwrap()),
+            Some("relative/ignored"),
+        );
+        assert_eq!(intl, shared);
+        assert_eq!(dom, shared);
+
+        let files = workbuddy_settings_files_from(
+            &home,
+            "",
+            Some(shared.to_str().unwrap()),
+            Some(shared.to_str().unwrap()),
+        );
+        assert_eq!(
+            files,
+            vec![shared.join("settings.json")],
+            "共享目录只能产生一份 settings.json，不得重复装 hook"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

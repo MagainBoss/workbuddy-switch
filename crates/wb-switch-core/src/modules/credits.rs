@@ -383,11 +383,16 @@ pub async fn authenticated_post(account: &Value, url: &str, body: Value) -> Valu
 async fn post_with_account(account: &Value, url: &str, body: Value) -> Value {
     let headers = resource_auth_headers(account, request_origin(url));
     let response = http_request(url, "POST", Some(body.clone()), Some(&headers)).await;
-    if is_transport_error(&response) {
+    let response = if is_transport_error(&response) {
         http_request(url, "POST", Some(body), Some(&headers)).await
     } else {
         response
+    };
+    // 对齐 Magpie 0.2.90 `accepted`：计费接口明确接受该 access token 时摘掉旧的刷新失败标记。
+    if is_success(&response) {
+        crate::modules::refresh::note_access_token_accepted(account);
     }
+    response
 }
 
 fn request_origin(url: &str) -> &'static str {

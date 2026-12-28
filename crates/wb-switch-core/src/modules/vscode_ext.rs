@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use crate::modules::account::{self, get_str};
 use crate::modules::auth_file::build_account_obj;
-use crate::modules::config::{atomic_write, now_ms, store_dir};
+use crate::modules::config::{atomic_write, home_dir, now_ms, store_dir};
 use crate::modules::process;
-use crate::modules::variant::codebuddy_domain_for;
+use crate::modules::variant::{auth_logout_marker_path, codebuddy_domain_for};
 use crate::modules::vscode_secret::{
     has_secret_row_for, inject_secret_for, read_secret_for, state_db_path_for,
     VscodeSafeStorageTarget,
@@ -687,6 +687,57 @@ fn relaunch_closed_on_error(
     }
 }
 
+/// 共享认证文件名：`<authentication.id>@<scope>.info`。
+///
+/// 来自扩展 `tencent-cloud.coding-copilot` 5.1.46889733 实测：
+/// `authentication.id = "Tencent-Cloud.coding-copilot"`，`sharedAuthFileScope: "auto"`
+/// 解析为 `env.uriScheme`（VS Code 下为 `"vscode"`）。不能用小写 `EXTENSION_ID` 拼。
+const SHARED_AUTH_FILE_NAME: &str = "Tencent-Cloud.coding-copilot@vscode.info";
+
+/// 共享认证文件路径：`FilePathServiceImpl.getBasePath()`（win32 下为
+/// `<homedir>/AppData/Local/CodeBuddyExtension`）+ `Data/Public/auth/<文件名>`。
+fn shared_auth_file_path_at(home: &Path) -> PathBuf {
+    home.join("AppData")
+        .join("Local")
+        .join("CodeBuddyExtension")
+        .join("Data")
+        .join("Public")
+        .join("auth")
+        .join(SHARED_AUTH_FILE_NAME)
+}
+
+/// 构造共享认证文件 JSON：取会话载荷里的 `{account, auth, accounts}`，与官方
+/// `SharedAuthFileWriter.writeSession` 写出的形状一致。
+fn build_shared_auth_json(session_json: &str) -> Option<String> {
+    let root: Value = serde_json::from_str(session_json).ok()?;
+    if !root.is_object() {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    for key in ["account", "auth", "accounts"] {
+        if let Some(value) = root.get(key) {
+            out.insert(key.to_string(), value.clone());
+        }
+    }
+    serde_json::to_string(&Value::Object(out)).ok()
+}
+
+/// 原子写入共享认证文件并删除 `.logged-out` 标记（顺序对齐官方 `SharedAuthFileWriter`：
+/// 先写 `.info` 再删退出标记，中途任何时刻 watcher 都不会看到「无 `.info` + 有标记」）。
+fn sync_shared_auth_file_at(shared_file: &Path, shared_payload: &str) -> Result<(), String> {
+    let parent = shared_file
+        .parent()
+        .ok_or_else(|| "共享认证文件路径缺少父目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建 VS Code 共享认证目录失败：{e}"))?;
+    atomic_write(shared_file, shared_payload)
+        .map_err(|e| format!("写入 VS Code 共享认证文件失败：{e}"))?;
+    match std::fs::remove_file(auth_logout_marker_path(shared_file)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("清理 VS Code 共享认证退出标记失败：{e}")),
+    }
+}
+
 /// [`switch_account_after_close`] 的主体：**不负责失败兜底**（由外层统一处理，才能覆盖
 /// 「校验就失败」这类还没开始切换的早退）。
 fn switch_account_after_close_inner(
@@ -703,6 +754,15 @@ fn switch_account_after_close_inner(
 
     let db_path = inject_secret_for(&VSCODE_TARGET, &session, Some(&data_dir))
         .map_err(describe_inject_error)?;
+
+    // 扩展 5.1 的 SharedAuthFileWatcher：`.info` 无有效会话但 `.logged-out` 存在时会把
+    // secret storage 恢复的会话直接 `logout()` 清掉；`.logged-out` 残留或 `.info` 仍是旧号
+    // 时，切号后可能被登出或被 watcher 回滚。这里同步写目标会话到共享文件并清 `.logged-out`
+    // （两条切号路径都经过本函数；其它仍开着的 VS Code 窗口也会经官方 watcher 采纳切换）。
+    let shared_payload = build_shared_auth_json(&session)
+        .ok_or_else(|| "构造 VS Code 共享认证会话失败".to_string())?;
+    let shared_path = shared_auth_file_path_at(&home_dir());
+    sync_shared_auth_file_at(&shared_path, &shared_payload)?;
 
     set_active_account_id(account_id)?;
 
@@ -1123,5 +1183,72 @@ mod tests {
         let not_running = switch_message("测试号", false, None);
         assert!(not_running.contains("请打开 VS Code 生效"), "{not_running}");
         assert!(!not_running.contains("重载"), "{not_running}");
+    }
+
+    #[test]
+    fn shared_auth_sync_writes_info_and_removes_logout_marker() {
+        let base = std::env::temp_dir().join(format!(
+            "wb-switch-shared-auth-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let shared = shared_auth_file_path_at(&base);
+        assert_eq!(
+            shared.file_name().and_then(|n| n.to_str()),
+            Some("Tencent-Cloud.coding-copilot@vscode.info"),
+            "共享文件名必须来自 authentication.id 与 uriScheme"
+        );
+        let rel = shared.to_string_lossy().replace('\\', "/");
+        assert!(
+            rel.contains("AppData/Local/CodeBuddyExtension/Data/Public/auth/"),
+            "共享认证路径与官方 sharedDataPath 不一致: {rel}"
+        );
+
+        // 预置旧的 .info 和 .logged-out：模拟用户在插件里退出过登录。
+        let parent = shared.parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        std::fs::write(
+            &shared,
+            r#"{"account":{"uid":"old"},"auth":{"accessToken":"old-at"}}"#,
+        )
+        .unwrap();
+        let marker = auth_logout_marker_path(&shared);
+        std::fs::write(&marker, "2026-12-28T00:00:00Z").unwrap();
+
+        let acc = json!({
+            "uid": "uid-target",
+            "nickname": "目标号",
+            "access_token": "at-target",
+            "refresh_token": "rt-target",
+            "domain": "www.workbuddy.cn",
+            "expiresAt": 1799999999999_i64,
+        });
+        let session = build_ext_session_json(&acc, None);
+        let payload = build_shared_auth_json(&session).expect("shared payload");
+        sync_shared_auth_file_at(&shared, &payload).unwrap();
+
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&shared).unwrap()).unwrap();
+        assert_eq!(on_disk["account"]["uid"], "uid-target");
+        assert_eq!(on_disk["auth"]["accessToken"], "at-target");
+        assert_eq!(on_disk["auth"]["domain"], "www.codebuddy.cn");
+        assert!(
+            on_disk.get("accessToken").is_none(),
+            "共享文件保持官方 account/auth/accounts 三键形状"
+        );
+        assert!(
+            !marker.exists(),
+            ".logged-out 必须被清除，否则 watcher 会登出注入的会话"
+        );
+
+        // 幂等：标记已不存在时再次同步仍成功。
+        sync_shared_auth_file_at(&shared, &payload).unwrap();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn build_shared_auth_json_rejects_non_object() {
+        assert!(build_shared_auth_json("not json").is_none());
+        assert!(build_shared_auth_json("[]").is_none());
+        assert!(build_shared_auth_json("{}").is_some());
     }
 }

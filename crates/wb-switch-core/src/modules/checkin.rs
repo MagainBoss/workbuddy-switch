@@ -39,6 +39,9 @@ use crate::modules::variant::WbVariant;
 
 static CHECKIN_RUNNING: AtomicBool = AtomicBool::new(false);
 static CHECKIN_ACCOUNTS_RUNNING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// `blocked for security` 风控拒绝的自动签到抑制截止时间（按账号 key，北京次日零点 ms）。
+/// 只约束自动签到轮次；用户手动单号 / 批量签到仍可立即尝试（对齐 Magpie `checkinRefused`）。
+static SECURITY_BLOCKED_UNTIL: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 
 /// 上一轮是否有账号提交/查询失败（进程内，不落盘）。
 static LAST_CYCLE_HAD_ERRORS: AtomicBool = AtomicBool::new(false);
@@ -162,10 +165,13 @@ fn skips_refresh_before_retry(_variant: WbVariant, resp: &Value) -> bool {
 async fn resource_summary_readable(account: &Value, variant: WbVariant) -> bool {
     let headers = resource_probe_headers(account);
     let paths = variant.billing_paths("/billing/meter/get-user-resource-summary");
+    let domain = account.get("domain").and_then(Value::as_str).unwrap_or("");
+    let base = variant.api_endpoint_for(domain);
     for path in paths {
-        let url = format!("{}{path}", variant.api_endpoint());
+        let url = format!("{base}{path}");
         let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
         if matches!(response_code(&resp), Some(0) | Some(200)) {
+            crate::modules::refresh::note_access_token_accepted(account);
             return true;
         }
         if !is_route_missing(&resp) {
@@ -181,9 +187,14 @@ async fn checkin_request_once(path: &str, account: &Value, variant: WbVariant) -
     if let Some(err) = envelope_token_error(account) {
         return json!({"code": -2, "message": err});
     }
-    let url = format!("{}{path}", variant.api_endpoint());
+    let domain = account.get("domain").and_then(Value::as_str).unwrap_or("");
+    let base = variant.api_endpoint_for(domain);
+    let url = format!("{base}{path}");
     let headers = checkin_headers(account);
     let mut resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
+    if matches!(response_code(&resp), Some(0) | Some(200) | Some(1001)) {
+        crate::modules::refresh::note_access_token_accepted(account);
+    }
     if response_code(&resp) == Some(401) && resource_summary_readable(account, variant).await {
         return json!({
             "code": 1002,
@@ -204,6 +215,9 @@ async fn checkin_request_once(path: &str, account: &Value, variant: WbVariant) -
         let refreshed = refresh_account_token(account.clone()).await;
         let headers = checkin_headers(&refreshed);
         resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
+        if matches!(response_code(&resp), Some(0) | Some(200) | Some(1001)) {
+            crate::modules::refresh::note_access_token_accepted(&refreshed);
+        }
     }
     resp
 }
@@ -397,9 +411,20 @@ pub async fn checkin_account(account: &Value) -> Value {
     let variant = variant_of(&acc).as_str();
     let status = get_checkin_status(&acc).await;
     match decide_from_status(&status) {
-        StatusDecision::Already => return json!({"result": "already"}),
+        StatusDecision::Already => {
+            clear_security_block(&acc);
+            return json!({"result": "already"});
+        }
         StatusDecision::Inactive(message) => return record_inactive(&acc, &message),
         StatusDecision::Error(error) => {
+            if is_security_blocked_message(&error) {
+                let until = note_security_block(&acc, now_ms());
+                return json!({
+                    "result": "error",
+                    "error": error,
+                    "securityBlockedUntil": until,
+                });
+            }
             return json!({"result": "error", "error": error});
         }
         StatusDecision::Submit => {}
@@ -448,7 +473,16 @@ pub async fn checkin_account(account: &Value) -> Value {
         entry_map["error"] = json!(e);
     }
     add_checkin_log(&entry_map);
-    json!({"result": result, "error": error})
+    if result == "success" || result == "already" {
+        clear_security_block(&acc);
+    }
+    let security_blocked =
+        result == "error" && error.as_deref().is_some_and(is_security_blocked_message);
+    let mut out = json!({"result": result, "error": error});
+    if security_blocked {
+        out["securityBlockedUntil"] = json!(note_security_block(&acc, now_ms()));
+    }
+    out
 }
 
 pub fn date_str(ts_ms: Option<i64>) -> String {
@@ -504,6 +538,56 @@ fn account_key(account: &Value) -> String {
         .filter(|id| !id.is_empty())
         .map(String::from)
         .unwrap_or_else(|| account_display_name(account))
+}
+
+fn security_blocked_map() -> &'static Mutex<HashMap<String, i64>> {
+    SECURITY_BLOCKED_UNTIL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 是否为 WorkBuddy 的安全风控拒绝文案（对齐 Magpie `CHECKIN_BLOCKED = /blocked for security/i`）。
+fn is_security_blocked_message(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("blocked for security")
+}
+
+/// 给定时刻之后的下一个北京零点（UTC+8 00:00）的 Unix 毫秒时间戳。
+///
+/// 与 Magpie `checkinRefused` 的 `(floor((now + zone) / day) + 1) * day - zone` 完全一致，
+/// 用 `div_euclid` 避免负时间戳截断除法偏差。
+fn next_beijing_day_start_ms(now: i64) -> i64 {
+    const DAY: i64 = 24 * 3600 * 1000;
+    const ZONE: i64 = 8 * 3600 * 1000;
+    ((now + ZONE).div_euclid(DAY) + 1) * DAY - ZONE
+}
+
+fn security_block_active_in(map: &HashMap<String, i64>, account: &Value, now: i64) -> bool {
+    map.get(&account_key(account))
+        .is_some_and(|until| *until > now)
+}
+
+fn security_block_active(account: &Value, now: i64) -> bool {
+    let map = security_blocked_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    security_block_active_in(&map, account, now)
+}
+
+/// 记录一次风控拒绝，返回抑制截止时间（北京次日零点 ms）。
+fn note_security_block(account: &Value, now: i64) -> i64 {
+    let until = next_beijing_day_start_ms(now);
+    let mut map = security_blocked_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.insert(account_key(account), until);
+    until
+}
+
+fn clear_security_block(account: &Value) {
+    let mut map = security_blocked_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(&account_key(account));
 }
 
 /// 窗口生效条件：两个字段都能解析成 `"HH:MM"` 且 `start < end`（不支持跨午夜）。
@@ -730,8 +814,13 @@ pub fn next_cycle_delay() -> Duration {
     let cfg = load_checkin_config();
     let window = window_minutes(&cfg);
     // 窗口未生效时不必读账号库/日志：直接走既有 30 分钟节奏。
+    // 被风控抑制到北京零点的账号不计入窗口目标（与 `run_checkin_cycle` 跳过一致）。
     let accounts = if window.is_some() {
+        let now = now_ms();
         auto_checkin_accounts(load_accounts(), &cfg)
+            .into_iter()
+            .filter(|acc| !security_block_active(acc, now))
+            .collect()
     } else {
         Vec::new()
     };
@@ -784,9 +873,18 @@ pub async fn run_checkin_cycle(_mode: CheckinCycleMode) -> Value {
     if cfg.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
         return json!({"status": "disabled"});
     }
-    let accounts = auto_checkin_accounts(load_accounts(), &cfg);
-    if accounts.is_empty() {
+    let candidates = auto_checkin_accounts(load_accounts(), &cfg);
+    if candidates.is_empty() {
         return json!({"status": "no_accounts"});
+    }
+    let now = now_ms();
+    let accounts: Vec<Value> = candidates
+        .into_iter()
+        .filter(|acc| !security_block_active(acc, now))
+        .collect();
+    if accounts.is_empty() {
+        record_cycle_health(false);
+        return json!({"status": "skipped", "reason": "security_blocked", "accounts": []});
     }
     let window = window_minutes(&cfg);
     // 窗口未生效时，不再按时间过滤允许自动签到的账号。
@@ -804,7 +902,8 @@ pub async fn run_checkin_cycle(_mode: CheckinCycleMode) -> Value {
     for acc in accounts {
         let result = checkin_account(&acc).await;
         let outcome = result.get("result").and_then(Value::as_str);
-        if outcome == Some("error") {
+        // 风控拒绝（blocked for security）当日重试必然无效，不触发 5 分钟快速重试。
+        if outcome == Some("error") && result.get("securityBlockedUntil").is_none() {
             had_errors = true;
         }
         if outcome == Some("already") {
@@ -1993,5 +2092,49 @@ mod tests {
         record_cycle_health(false);
         assert!(!LAST_CYCLE_HAD_ERRORS.load(Ordering::Relaxed));
         assert_eq!(FAST_RETRY_BUDGET.load(Ordering::Relaxed), FAST_RETRY_MAX);
+    }
+
+    #[test]
+    fn security_block_message_and_beijing_midnight_match_magpie() {
+        assert!(is_security_blocked_message(
+            "This check-in was blocked for security reasons. Please try again later."
+        ));
+        assert!(is_security_blocked_message("Blocked For Security"));
+        assert!(!is_security_blocked_message("context deadline exceeded"));
+        assert!(!is_security_blocked_message("超出频率限制"));
+
+        let ms = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp_millis()
+        };
+        assert_eq!(
+            next_beijing_day_start_ms(ms("2026-12-22T12:00:00+08:00")),
+            ms("2026-12-23T00:00:00+08:00")
+        );
+        assert_eq!(
+            next_beijing_day_start_ms(ms("2026-12-22T23:59:59+08:00")),
+            ms("2026-12-23T00:00:00+08:00")
+        );
+        assert_eq!(
+            next_beijing_day_start_ms(ms("2026-12-23T00:00:00+08:00")),
+            ms("2026-12-24T00:00:00+08:00")
+        );
+        // 非北京时区本地时间也要按固定 UTC+8 计算（服务器 UTC 时刻等价）。
+        assert_eq!(
+            next_beijing_day_start_ms(ms("2026-12-22T15:30:00Z")),
+            ms("2026-12-23T00:00:00+08:00")
+        );
+    }
+
+    #[test]
+    fn security_block_active_only_until_recorded_deadline_for_same_account() {
+        let a = json!({"id": "acc-1"});
+        let b = json!({"id": "acc-2"});
+        let mut map = HashMap::new();
+        map.insert("acc-1".to_string(), 10_000_i64);
+        assert!(security_block_active_in(&map, &a, 9_999));
+        assert!(!security_block_active_in(&map, &a, 10_000));
+        assert!(!security_block_active_in(&map, &b, 5_000));
     }
 }

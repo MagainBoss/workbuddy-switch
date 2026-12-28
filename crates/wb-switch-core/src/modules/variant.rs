@@ -8,8 +8,8 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 use crate::modules::config::{
-    env_config_dir, home_dir, CHECKIN_API_PREFIX, WORKBUDDY_AI_CONFIG_DIR_ENV,
-    WORKBUDDY_API_ENDPOINT, WORKBUDDY_API_PREFIX, WORKBUDDY_CONFIG_DIR_ENV, WORKBUDDY_PLATFORM,
+    client_config_dir_env, home_dir, CHECKIN_API_PREFIX, WORKBUDDY_API_ENDPOINT,
+    WORKBUDDY_API_PREFIX, WORKBUDDY_PLATFORM,
 };
 
 /// 国际版 API 基址。
@@ -88,6 +88,34 @@ fn has_ai_domain_suffix(domain: &str) -> bool {
         .ends_with(AI_DOMAIN_SUFFIX)
 }
 
+/// 腾讯 iOA 的 SSO 域名（虽然符合 `*.sso.*` 形态，但由档位默认端点服务，见 `product.ioa.json`）。
+const CLOUD_HOSTED_IOA_HOSTS: [&str; 2] = [
+    "tencent.sso.copilot.tencent.com",
+    "tencent.sso.codebuddy.cn",
+];
+/// 云托管企业域后缀（对齐 Magpie `CLOUD_HOSTED`：`*.sso.copilot.tencent.com` /
+/// `*.copilot.qq.com` / `*.sso.codebuddy.cn`，前缀仅限单段 `[a-z0-9-]+`）。
+const CLOUD_HOSTED_SUFFIXES: [&str; 3] = [
+    ".sso.copilot.tencent.com",
+    ".copilot.qq.com",
+    ".sso.codebuddy.cn",
+];
+
+/// 是否为云托管企业专属域名（单段前缀，非 iOA 主机）。
+fn is_cloud_hosted_domain(domain_lower: &str) -> bool {
+    if CLOUD_HOSTED_IOA_HOSTS.contains(&domain_lower) {
+        return false;
+    }
+    CLOUD_HOSTED_SUFFIXES.iter().any(|suffix| {
+        domain_lower.strip_suffix(suffix).is_some_and(|prefix| {
+            !prefix.is_empty()
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+    })
+}
+
 /// WorkBuddy 档位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -162,6 +190,18 @@ impl WbVariant {
             Self::Cn => WORKBUDDY_API_ENDPOINT,
             Self::Ai => AI_API_ENDPOINT,
         }
+    }
+
+    /// 按账号 `domain` 选择 API 基址（对齐 Magpie 插件 `endpointOf`）。
+    ///
+    /// 云托管企业域直连 `https://<domain>`（企业 token 在档位默认端点无效，见 Magpie
+    /// `endpointOf` 说明）；空域 / iOA / 普通产品域一律回落本档位默认 `api_endpoint()`。
+    pub fn api_endpoint_for(self, domain: &str) -> String {
+        let d = domain.trim().to_ascii_lowercase();
+        if is_cloud_hosted_domain(&d) {
+            return format!("https://{d}");
+        }
+        self.api_endpoint().to_string()
     }
 
     /// 设备码流程接口前缀（两档位相同）。
@@ -336,15 +376,24 @@ impl WbVariant {
 
     /// 客户端数据根。
     ///
-    /// 国内版支持 `WORKBUDDY_CONFIG_DIR` 重定向（与 Magpie / 官方客户端一致）；
-    /// 国际版支持自己的 `WORKBUDDY_AI_CONFIG_DIR`，**故意不读** `WORKBUDDY_CONFIG_DIR`
-    /// ——否则会写进国内版的数据目录。未设置时分别固定 `~/.workbuddy` / `~/.workbuddy-ai`。
+    /// 两档位统一对齐官方客户端 `resolveWorkbuddyConfigDir`（本机 5.13.2 / 5.13.4
+    /// `workbuddy-product-config.js` 与 `app-instance.js` 实测）：先看 `WORKBUDDY_CONFIG_DIR`，
+    /// 再看 `CODEBUDDY_CONFIG_DIR`（客户端启动时会把解析结果同时写回这两个变量），都不设
+    /// 时取默认目录（CN `~/.workbuddy`，AI 按 `customUserDataDir` 为 `~/.workbuddy-ai`）。
+    /// 客户端代码与 Magpie 文档都**不读** `WORKBUDDY_AI_CONFIG_DIR`，因此这里也不读它——
+    /// 否则按官方 `WORKBUDDY_CONFIG_DIR` 重定向 AI 时，本工具会去找错目录。
     pub fn data_root(self) -> PathBuf {
+        self.data_root_from(client_config_dir_env(), &home_dir())
+    }
+
+    /// [`Self::data_root`] 的显式输入版本：纯函数，便于单测不受进程环境变量干扰。
+    pub(crate) fn data_root_from(self, env_dir: Option<PathBuf>, home: &Path) -> PathBuf {
+        if let Some(dir) = env_dir {
+            return dir;
+        }
         match self {
-            Self::Cn => env_config_dir(WORKBUDDY_CONFIG_DIR_ENV)
-                .unwrap_or_else(|| home_dir().join(CN_DATA_ROOT)),
-            Self::Ai => env_config_dir(WORKBUDDY_AI_CONFIG_DIR_ENV)
-                .unwrap_or_else(|| home_dir().join(AI_DATA_ROOT)),
+            Self::Cn => home.join(CN_DATA_ROOT),
+            Self::Ai => home.join(AI_DATA_ROOT),
         }
     }
 
@@ -791,9 +840,28 @@ mod tests {
 
     #[test]
     fn data_root_and_cache_keys_are_distinguishable() {
-        assert!(WbVariant::Cn.data_root().ends_with(CN_DATA_ROOT));
-        assert!(WbVariant::Ai.data_root().ends_with(AI_DATA_ROOT));
-        assert_ne!(WbVariant::Cn.data_root(), WbVariant::Ai.data_root());
+        // 纯函数测试默认目录（不受测试进程 WORKBUDDY_CONFIG_DIR 影响）。
+        let home = Path::new("C:\\Users\\tester");
+        assert!(WbVariant::Cn
+            .data_root_from(None, home)
+            .ends_with(CN_DATA_ROOT));
+        assert!(WbVariant::Ai
+            .data_root_from(None, home)
+            .ends_with(AI_DATA_ROOT));
+        assert_ne!(
+            WbVariant::Cn.data_root_from(None, home),
+            WbVariant::Ai.data_root_from(None, home)
+        );
+        // 客户端两档共用的 WORKBUDDY_CONFIG_DIR 一旦设置，两档都跟它走。
+        let custom = PathBuf::from("D:\\custom\\wb-config");
+        assert_eq!(
+            WbVariant::Cn.data_root_from(Some(custom.clone()), home),
+            custom
+        );
+        assert_eq!(
+            WbVariant::Ai.data_root_from(Some(custom.clone()), home),
+            custom
+        );
         assert_eq!(WbVariant::Cn.exe_cache_key(), "cn");
         assert_eq!(WbVariant::Ai.exe_cache_key(), "ai");
     }
@@ -980,5 +1048,47 @@ mod tests {
             codebuddy_domain_for("   ", WbVariant::Ai),
             "www.codebuddy.ai"
         );
+    }
+
+    #[test]
+    fn api_endpoint_for_routes_cloud_hosted_and_keeps_defaults() {
+        // 云托管企业域（单段前缀）→ 直连企业域。
+        assert_eq!(
+            WbVariant::Cn.api_endpoint_for("TenantA.sso.copilot.tencent.com"),
+            "https://tenanta.sso.copilot.tencent.com"
+        );
+        assert_eq!(
+            WbVariant::Cn.api_endpoint_for("corp.copilot.qq.com"),
+            "https://corp.copilot.qq.com"
+        );
+        assert_eq!(
+            WbVariant::Ai.api_endpoint_for("org.sso.codebuddy.cn"),
+            "https://org.sso.codebuddy.cn"
+        );
+        // iOA 主机与普通产品域 → 档位默认端点。
+        for d in [
+            "",
+            "   ",
+            "tencent.sso.copilot.tencent.com",
+            "tencent.sso.codebuddy.cn",
+            "www.workbuddy.cn",
+            "www.codebuddy.cn",
+            "www.workbuddy.ai",
+            // 多级前缀或相似后缀不得误判。
+            "sub.org.sso.copilot.tencent.com",
+            "evilsso.copilot.tencent.com",
+            "org.sso.copilot.tencent.com.evil.com",
+        ] {
+            assert_eq!(
+                WbVariant::Cn.api_endpoint_for(d),
+                WbVariant::Cn.api_endpoint(),
+                "CN 不应改路由: {d}"
+            );
+            assert_eq!(
+                WbVariant::Ai.api_endpoint_for(d),
+                WbVariant::Ai.api_endpoint(),
+                "AI 不应改路由: {d}"
+            );
+        }
     }
 }

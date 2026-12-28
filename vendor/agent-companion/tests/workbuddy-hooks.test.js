@@ -8,6 +8,8 @@ import {
   WorkBuddyPoller,
   mergeWorkBuddyHooks,
   installWorkBuddyHooks,
+  workBuddySettingsCandidates,
+  defaultWorkBuddyPaths,
   HOOK_SCRIPT_NAME,
 } from '../collector/lib/workbuddy.js';
 
@@ -120,4 +122,41 @@ test('WorkBuddy host exit aborts the unfinished round and recovers on the next h
   assert.equal(hub.sources.workbuddy.state, 'ok');
   assert.equal(hub.sessions.get('workbuddy:x').status, 'running');
   assert.equal(hub.sessions.get('workbuddy:x').endedBy, undefined);
+});
+
+test('WorkBuddy settings candidates follow client config env vars and dedupe shared dirs', async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'workbuddy-env-'));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const shared = path.join(home, 'shared-config');
+  await fs.mkdir(shared, { recursive: true });
+
+  // 客户端不读 WORKBUDDY_AI_CONFIG_DIR；未设共用变量时按各自默认目录。
+  const defaults = workBuddySettingsCandidates(home, {
+    WORKBUDDY_AI_CONFIG_DIR: path.join(home, 'ignored-ai'),
+  });
+  assert.deepEqual(defaults.map(c => c.dir), [
+    path.join(home, '.workbuddy-ai'),
+    path.join(home, '.workbuddy'),
+  ]);
+
+  // WORKBUDDY_CONFIG_DIR 优先于 CODEBUDDY_CONFIG_DIR，两档共用同一目录且不重复收集/安装。
+  const sharedEnv = {
+    WORKBUDDY_CONFIG_DIR: shared,
+    CODEBUDDY_CONFIG_DIR: path.join(home, 'cb-config'),
+  };
+  assert.deepEqual(defaultWorkBuddyPaths(home, sharedEnv), [shared]);
+  await fs.writeFile(path.join(shared, 'settings.json'), '{}\n');
+
+  const installed = await installWorkBuddyHooks(home, {
+    monitorUrl: 'http://127.0.0.1:9',
+    env: sharedEnv,
+  });
+  assert.deepEqual(installed.settingsPaths, [path.join(shared, 'settings.json')]);
+
+  // 只有 CODEBUDDY_CONFIG_DIR 时也重定向两档；相对路径无效时忽略。
+  assert.deepEqual(defaultWorkBuddyPaths(home, { CODEBUDDY_CONFIG_DIR: shared }), [shared]);
+  assert.deepEqual(defaultWorkBuddyPaths(home, { CODEBUDDY_CONFIG_DIR: 'relative/dir' }), [
+    path.join(home, '.workbuddy-ai'),
+    path.join(home, '.workbuddy'),
+  ]);
 });

@@ -49,9 +49,17 @@ function configDirFromEnv(value, home) {
   return path.isAbsolute(expanded) ? expanded : null;
 }
 
+// 与官方客户端 `resolveWorkbuddyConfigDir` 一致：两档共用 WORKBUDDY_CONFIG_DIR → CODEBUDDY_CONFIG_DIR；
+// 客户端不读 WORKBUDDY_AI_CONFIG_DIR。共享变量设置后两档落在同一目录，消费侧需去重。
+function sharedConfigDirFromEnv(env, home) {
+  return configDirFromEnv(env?.WORKBUDDY_CONFIG_DIR, home)
+    || configDirFromEnv(env?.CODEBUDDY_CONFIG_DIR, home);
+}
+
 export function workBuddySettingsCandidates(home = os.homedir(), env = process.env) {
-  const aiDir = configDirFromEnv(env.WORKBUDDY_AI_CONFIG_DIR, home) || path.join(home, '.workbuddy-ai');
-  const cnDir = configDirFromEnv(env.WORKBUDDY_CONFIG_DIR, home) || path.join(home, '.workbuddy');
+  const sharedDir = sharedConfigDirFromEnv(env, home);
+  const aiDir = sharedDir || path.join(home, '.workbuddy-ai');
+  const cnDir = sharedDir || path.join(home, '.workbuddy');
   return [
     { label: 'international', dir: aiDir, settingsPath: path.join(aiDir, 'settings.json') },
     { label: 'domestic', dir: cnDir, settingsPath: path.join(cnDir, 'settings.json') },
@@ -62,17 +70,20 @@ async function exists(p) {
   try { await fs.stat(p); return true; } catch { return false; }
 }
 
-export async function resolveWorkBuddySettingsPathsAsync(home = os.homedir(), { settingsDir } = {}) {
+export async function resolveWorkBuddySettingsPathsAsync(home = os.homedir(), { settingsDir, env = process.env } = {}) {
   if (settingsDir) return [path.join(settingsDir, 'settings.json')];
-  const [international, domestic] = workBuddySettingsCandidates(home);
+  const [international, domestic] = workBuddySettingsCandidates(home, env);
   const files = [];
   if (await exists(international.dir) || await exists(international.settingsPath)) files.push(international.settingsPath);
-  if (await exists(domestic.settingsPath) || await exists(path.join(domestic.dir, 'workbuddy.db'))) files.push(domestic.settingsPath);
+  if (!files.includes(domestic.settingsPath)
+    && (await exists(domestic.settingsPath) || await exists(path.join(domestic.dir, 'workbuddy.db')))) {
+    files.push(domestic.settingsPath);
+  }
   return files;
 }
 
-export function defaultWorkBuddyPaths(home = os.homedir()) {
-  return workBuddySettingsCandidates(home).map(c => c.dir);
+export function defaultWorkBuddyPaths(home = os.homedir(), env = process.env) {
+  return [...new Set(workBuddySettingsCandidates(home, env).map(c => c.dir))];
 }
 
 function hookCommand(scriptPath) {
@@ -136,8 +147,8 @@ async function installWorkBuddyHooksAt(settingsPath, { monitorUrl, scriptSource 
   return { scriptPath, settingsPath, native: !!nativeInstalled };
 }
 
-export async function installWorkBuddyHooks(home, { monitorUrl = 'http://127.0.0.1:8849', scriptSource, settingsDir } = {}) {
-  const settingsPaths = await resolveWorkBuddySettingsPathsAsync(home, { settingsDir });
+export async function installWorkBuddyHooks(home, { monitorUrl = 'http://127.0.0.1:8849', scriptSource, settingsDir, env = process.env } = {}) {
+  const settingsPaths = await resolveWorkBuddySettingsPathsAsync(home, { settingsDir, env });
   const installed = [];
   for (const settingsPath of settingsPaths) {
     const result = await installWorkBuddyHooksAt(settingsPath, { monitorUrl, scriptSource });

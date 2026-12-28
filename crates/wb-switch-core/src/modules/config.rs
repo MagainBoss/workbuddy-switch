@@ -64,15 +64,34 @@ pub fn home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 客户端配置目录环境变量（与官方客户端 / Magpie 同口径）。
+/// 客户端配置目录环境变量（与官方客户端 `resolveWorkbuddyConfigDir` 同口径）。
 pub const WORKBUDDY_CONFIG_DIR_ENV: &str = "WORKBUDDY_CONFIG_DIR";
-/// 国际版客户端的配置目录环境变量：两档位互不读对方的变量，避免写进另一档位的数据目录。
-pub const WORKBUDDY_AI_CONFIG_DIR_ENV: &str = "WORKBUDDY_AI_CONFIG_DIR";
+/// 客户端配置目录第二环境变量：客户端 `resolveWorkbuddyConfigDir` 在 `WORKBUDDY_CONFIG_DIR`
+/// 未设时读它（CN / AI 两档相同；客户端本身不设也不读 `WORKBUDDY_AI_CONFIG_DIR`）。
+pub const CODEBUDDY_CONFIG_DIR_ENV: &str = "CODEBUDDY_CONFIG_DIR";
 
-/// 把配置目录环境变量的取值规范化为绝对路径：去首尾空白、展开 `~`，空值 / 相对路径
-/// 一律视为未设置（对齐 Magpie `appdir` 对路径变量的校验，避免相对目录随 cwd 漂移）。
+/// 去掉成对包裹引号（对齐客户端 `stripWrappingQuotes`：最多剥两层匹配的 `'` 或 `"`）。
+fn strip_wrapping_quotes(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for _ in 0..2 {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2
+            && (bytes[0] == b'"' || bytes[0] == b'\'')
+            && bytes[bytes.len() - 1] == bytes[0]
+        {
+            s = s[1..s.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// 把配置目录环境变量的取值规范化为绝对路径：去首尾空白与包裹引号、展开 `~`，空值 /
+/// 相对路径一律视为未设置（避免相对目录随 cwd 漂移）。
 pub fn env_config_dir_from(value: Option<std::ffi::OsString>, home: &Path) -> Option<PathBuf> {
-    let raw = value?.to_string_lossy().trim().to_string();
+    let trimmed = value?.to_string_lossy().trim().to_string();
+    let raw = strip_wrapping_quotes(&trimmed);
     if raw.is_empty() {
         return None;
     }
@@ -81,7 +100,7 @@ pub fn env_config_dir_from(value: Option<std::ffi::OsString>, home: &Path) -> Op
     } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         home.join(rest)
     } else {
-        PathBuf::from(&raw)
+        PathBuf::from(raw)
     };
     expanded.is_absolute().then_some(expanded)
 }
@@ -89,6 +108,25 @@ pub fn env_config_dir_from(value: Option<std::ffi::OsString>, home: &Path) -> Op
 /// 读环境变量并解析为配置目录；未设置 / 非法返回 None。
 pub fn env_config_dir(var_name: &str) -> Option<PathBuf> {
     env_config_dir_from(std::env::var_os(var_name), &home_dir())
+}
+
+/// 按官方客户端 `resolveWorkbuddyConfigDir` 的优先级解析配置目录环境变量：
+/// `WORKBUDDY_CONFIG_DIR` → `CODEBUDDY_CONFIG_DIR`（两档位共用同一组变量）。
+pub fn client_config_dir_from(
+    workbuddy_dir: Option<std::ffi::OsString>,
+    codebuddy_dir: Option<std::ffi::OsString>,
+    home: &Path,
+) -> Option<PathBuf> {
+    env_config_dir_from(workbuddy_dir, home).or_else(|| env_config_dir_from(codebuddy_dir, home))
+}
+
+/// 从当前进程环境读取客户端配置目录覆盖；未设置返回 None。
+pub fn client_config_dir_env() -> Option<PathBuf> {
+    client_config_dir_from(
+        std::env::var_os(WORKBUDDY_CONFIG_DIR_ENV),
+        std::env::var_os(CODEBUDDY_CONFIG_DIR_ENV),
+        &home_dir(),
+    )
 }
 
 pub fn store_dir() -> PathBuf {
@@ -1862,5 +1900,49 @@ mod tests {
             );
         }
         assert_eq!(env_config_dir_from(None, &home), None);
+    }
+
+    #[test]
+    fn env_config_dir_strips_wrapping_quotes_like_client() {
+        let home = PathBuf::from("/home/tester");
+        assert_eq!(
+            env_config_dir_from(Some(std::ffi::OsString::from(r#""/custom/wb""#)), &home),
+            Some(PathBuf::from("/custom/wb"))
+        );
+        assert_eq!(
+            env_config_dir_from(Some(std::ffi::OsString::from("  '/custom/wb2'  ")), &home),
+            Some(PathBuf::from("/custom/wb2"))
+        );
+        assert_eq!(
+            env_config_dir_from(Some(std::ffi::OsString::from(r#""'/custom/wb3'""#)), &home),
+            Some(PathBuf::from("/custom/wb3"))
+        );
+    }
+
+    #[test]
+    fn client_config_dir_from_follows_workbuddy_then_codebuddy_priority() {
+        let home = PathBuf::from("/home/tester");
+        assert_eq!(
+            client_config_dir_from(
+                Some(std::ffi::OsString::from("/dir/wb")),
+                Some(std::ffi::OsString::from("/dir/cb")),
+                &home,
+            ),
+            Some(PathBuf::from("/dir/wb"))
+        );
+        assert_eq!(
+            client_config_dir_from(None, Some(std::ffi::OsString::from("/dir/cb")), &home),
+            Some(PathBuf::from("/dir/cb"))
+        );
+        // WORKBUDDY_CONFIG_DIR 为相对路径（无效）时回落 CODEBUDDY_CONFIG_DIR 的有效绝对路径。
+        assert_eq!(
+            client_config_dir_from(
+                Some(std::ffi::OsString::from("relative")),
+                Some(std::ffi::OsString::from("/dir/cb")),
+                &home,
+            ),
+            Some(PathBuf::from("/dir/cb"))
+        );
+        assert_eq!(client_config_dir_from(None, None, &home), None);
     }
 }

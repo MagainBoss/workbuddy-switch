@@ -5221,7 +5221,13 @@ mod tests {
 
     #[test]
     fn db_paths_follow_variant_data_root() {
-        let cn = SessionPaths::for_variant(WbVariant::Cn);
+        // 显式给「环境变量未设」的数据根，避免测试机 shell 里 WORKBUDDY_CONFIG_DIR
+        // （宿主 shell 会注入）让断言的默认后缀漂移。
+        let home = std::path::Path::new("wb-test-home");
+        let cn = SessionPaths {
+            data_root: WbVariant::Cn.data_root_from(None, home),
+            ..SessionPaths::for_variant(WbVariant::Cn)
+        };
         // Path::ends_with 按路径分量比较，Windows 上 `\` 与 `/` 等价；
         // 不要用 to_string_lossy().ends_with()——那会把分隔符写进断言。
         assert!(cn.workbuddy_db().ends_with(".workbuddy/workbuddy.db"));
@@ -5232,7 +5238,10 @@ mod tests {
         assert_eq!(cn_edge.parent(), Some(cn.data_root.as_path()));
         assert!(cn_edge.to_string_lossy().contains("edge-sync-mapping-"));
 
-        let ai = SessionPaths::for_variant(WbVariant::Ai);
+        let ai = SessionPaths {
+            data_root: WbVariant::Ai.data_root_from(None, home),
+            ..SessionPaths::for_variant(WbVariant::Ai)
+        };
         assert_eq!(ai.workbuddy_db().parent(), Some(ai.data_root.as_path()));
         assert_ne!(cn.workbuddy_db(), ai.workbuddy_db());
         // 国际版数据根与国内版不同构，默认文件名为 v4，且同样走动态发现。

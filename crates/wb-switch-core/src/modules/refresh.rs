@@ -33,7 +33,7 @@ use crate::modules::account::{
 };
 use crate::modules::auth_file::{self, AuthCredentialSnapshot};
 use crate::modules::config::{
-    http_request, load_checkin_config, norm_ts, now_ms, store_dir, RunFlagGuard,
+    http_request_raw, load_checkin_config, norm_ts, now_ms, response_code, store_dir, RunFlagGuard,
 };
 use crate::modules::session_link::{try_lock_file, FileLock, LockError};
 
@@ -42,8 +42,9 @@ static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 /// 单账号刷新锁的最长等待：正常一次续期 1s 上下，20s 足够覆盖并发调用里最慢的那次。
 const REFRESH_LOCK_WAIT: Duration = Duration::from_secs(20);
 const REFRESH_LOCK_POLL: Duration = Duration::from_millis(50);
-/// 瞬时失败的退避上限：1 分钟起翻倍，封顶 1 小时（magpie 同款节奏）。
-const MAX_BACKOFF_MS: i64 = 60 * 60 * 1000;
+/// 瞬时失败 / 未决拒绝的退避上限：1 分钟起翻倍，封顶 30 分钟（对齐 Magpie
+/// `AHEAD_RETRY_MS` / `AHEAD_RETRY_MOST`）。
+const MAX_BACKOFF_MS: i64 = 30 * 60 * 1000;
 
 /// 一次续期尝试的结局，供保活与切号流程如实汇报。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,12 +84,14 @@ impl RefreshOutcome {
     }
 }
 
-/// 刷新接口 URL：域名与路径前缀都按账号自身档位选（缺档位字段 → 国内版，零回归）。
+/// 刷新接口 URL：域名与路径前缀按账号自身档位选（缺档位字段 → 国内版，零回归）；
+/// 云托管企业账号直连企业域（对齐 Magpie `spend()` → `call(at(site, a), …)`）。
 fn refresh_url(account: &Value) -> String {
     let variant = crate::modules::account::variant_of(account);
+    let domain = account.get("domain").and_then(Value::as_str).unwrap_or("");
     format!(
         "{}{}/auth/token/refresh",
-        variant.api_endpoint(),
+        variant.api_endpoint_for(domain),
         variant.api_prefix()
     )
 }
@@ -204,25 +207,84 @@ fn apply_refresh_token_fields(account: &mut Value, data: &Value) {
 // 失败判定与退避（纯函数：口径固定下来才能被单测钉住）
 // ---------------------------------------------------------------------------
 
-/// 服务端是否**明确**表示这条 refresh 会话已经不可用。
+/// 服务端是否**明确**表示这条 refresh 会话已经不可用（决定是否标 `needs_relogin`）。
 ///
-/// 对齐 Magpie 插件 `signInGone`（README「Since 0.2.72」）：只有
-/// - code 12153（refresh token revoked / invalid_grant），
-/// - 任意响应消息包含 `invalid_grant`，
-/// - 或 HTTP 401 且消息明确写 `refresh token revoked`
+/// 对齐 Magpie 0.2.89 `signInGone`（README「Since 0.2.89」与 `unsure.test.mjs`）：
+/// 只认 WorkBuddy 的「话」而非单独的状态码——
+/// - 消息含 `invalid_grant`（任意 code / HTTP 状态，含 200 信封）；
+/// - 消息含 `revoked` 且（业务码 `12153` 或 HTTP 状态 `401`）。
 ///
-/// 才判定登录态消失。裸 401（网关前门拒绝）、`invalid_token`、5xx、429、断网与超时
-/// 都是瞬时失败——把裸 401 当成掉登录会在 access token 过期被网关先拒时误标账号，
-/// 一次断网也会把整个账号库标红。
-fn is_definitive_rejection(code: i64, message: &str) -> bool {
-    if code == 12153 {
+/// **12153 本身只是「刷新失败」通用码**，正文常包着上游瞬时故障（如
+/// `refresh token failed:idsvc token: context deadline exceeded`），不能据此判掉登录。
+/// 裸 401（前门 HTML）、`invalid_token`、`10000:token format error`、403、429、5xx、
+/// 断网同样不判掉登录，按瞬时/未决失败保留旧 token 并退避重试。
+fn is_definitive_rejection(status: i64, code: i64, message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("invalid_grant") {
         return true;
     }
-    let message = message.to_ascii_lowercase();
-    if message.contains("invalid_grant") {
-        return true;
+    (code == 12153 || status == 401) && lower.contains("revoked")
+}
+
+/// 刷新被拒响应（真实 HTTP `status` 与响应体业务 `code` 分开保存）。
+struct RefreshRejection {
+    code: i64,
+    message: String,
+    search_text: String,
+}
+
+fn first_non_empty_str<'a>(
+    candidates: impl IntoIterator<Item = Option<&'a Value>>,
+) -> Option<String> {
+    candidates
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 解析刷新失败响应：`status` 为真实 HTTP 状态（传输错误为 0），`text` 为原始响应体。
+///
+/// 对齐 Magpie `call()`：`code` 取 body `code`（无则 0，传输错误 -1），`message` 取
+/// `msg || message || error.message || error || text 前 200 字符`；`search_text` 把
+/// `message` 与原始体前 200 字符拼在一起，保证 `{"error":"invalid_grant"}` 这类非标准
+/// 字段里的掉登录关键词也不漏判（与 Magpie `why` 回退 `text.slice(0,200)` 同效）。
+fn parse_refresh_error(status: u16, text: &str) -> RefreshRejection {
+    if status == 0 {
+        let message = if text.trim().is_empty() {
+            "网络请求失败".to_string()
+        } else {
+            text.trim().chars().take(200).collect::<String>()
+        };
+        return RefreshRejection {
+            code: -1,
+            search_text: message.clone(),
+            message,
+        };
     }
-    code == 401 && message.contains("refresh token revoked")
+    let body: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let code = response_code(&body).unwrap_or(i64::from(status));
+    let snippet: String = text.chars().take(200).collect();
+    let message = first_non_empty_str([
+        body.get("msg"),
+        body.get("message"),
+        body.get("error").and_then(|e| e.get("message")),
+        body.get("error").filter(|e| e.is_string()),
+    ])
+    .unwrap_or_else(|| {
+        if snippet.trim().is_empty() {
+            format!("HTTP {status}")
+        } else {
+            snippet.clone()
+        }
+    });
+    RefreshRejection {
+        code,
+        search_text: format!("{message} {snippet}"),
+        message,
+    }
 }
 
 /// 最新一代凭据是否由官方客户端持有：`client_auth` 信封留档，或凭据本身就是
@@ -256,6 +318,24 @@ fn backoff_active(account: &Value) -> bool {
         .is_some_and(|at| at > now_ms())
 }
 
+/// 等锁期间是否已有其它刷新尝试对同一代凭据记了新的瞬时失败（对齐 Magpie `renew`
+/// 锁内 `now.n !== failures` 的共享拒绝语义）。手动刷新 / 保活刚读库的快照计数相等，
+/// 不会被历史退避窗口拦住；只有并发排队期间新发生的失败才直接共享。
+fn shared_failure_while_waiting(snapshot: &Value, current: &Value) -> bool {
+    if !backoff_active(current) {
+        return false;
+    }
+    let before = snapshot
+        .get("refresh_failures")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let now = current
+        .get("refresh_failures")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    now > before
+}
+
 /// 记一次瞬时失败：不碰 token，只叠加失败次数与下一次可重试时间。
 fn record_transient_failure(account: &mut Value, message: &str) {
     let failures = account
@@ -284,6 +364,63 @@ fn clear_refresh_marks(account: &mut Value) {
             map.remove(key);
         }
     }
+}
+
+/// `needs_relogin` 是否为旧版本把「非掉登录词」的刷新拒绝误写出来的标记。
+///
+/// 对齐 Magpie 0.2.89 `invalidAt` 的旧标记迁移（`!held.gone && !GONE_WORDS.test(reason)`）：
+/// 只清理由本模块刷新拒绝写入的 `"刷新失败…"` 且不含 `invalid_grant` / `revoked` 的标记；
+/// 「缺少 refresh token」「凭据为加密信封」等仍成立的结构性标记一律不动。
+fn is_stale_relogin_mark(account: &Value) -> bool {
+    if account.get("needs_relogin").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    let reason = account
+        .get("needs_relogin_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lower = reason.to_ascii_lowercase();
+    reason.starts_with("刷新失败") && !lower.contains("invalid_grant") && !lower.contains("revoked")
+}
+
+/// 若 `account` 带旧的非 gone 误标则清掉（连同退避计数），返回是否有改动。
+fn clear_stale_relogin_mark(account: &mut Value) -> bool {
+    if !is_stale_relogin_mark(account) {
+        return false;
+    }
+    clear_refresh_marks(account);
+    true
+}
+
+/// 服务端接受了该账号的 access token（计费 / 签到读到明确成功响应）时，摘掉刷新失败
+/// 留下的 `needs_relogin` 标记（对齐 Magpie 0.2.90 `accepted` → `renewed`）。
+///
+/// 只清刷新拒绝写入的标记，不动「缺少 refresh token」等结构性原因；落盘前重读账号库
+/// 最新记录，避免拿旧快照覆盖刚写入的新 token。
+pub fn note_access_token_accepted(account: &Value) {
+    if account.get("needs_relogin").and_then(Value::as_bool) != Some(true) || client_held(account) {
+        return;
+    }
+    let id = get_str(account, "id");
+    let mut target = match id.as_deref().and_then(find_account) {
+        Some(found) => found,
+        None => account.clone(),
+    };
+    if target.get("needs_relogin").and_then(Value::as_bool) != Some(true) || client_held(&target) {
+        return;
+    }
+    let reason = target
+        .get("needs_relogin_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !reason.starts_with("刷新失败") {
+        return;
+    }
+    if let Some(map) = target.as_object_mut() {
+        map.remove("needs_relogin");
+        map.remove("needs_relogin_reason");
+    }
+    let _ = upsert_account(&target);
 }
 
 /// 两代凭据是否相同（token 可能是明文串，也可能是加密信封对象，一律按值比较）。
@@ -545,6 +682,15 @@ pub async fn refresh_account_token_with_outcome(account: Value) -> (Value, Refre
     if client_held(&current) {
         return (current, RefreshOutcome::AppOwned);
     }
+    // 清掉旧版本把非 gone 词误标成 needs_relogin 的记录（含其退避状态）。
+    if clear_stale_relogin_mark(&mut current) {
+        let _ = upsert_account(&current);
+    }
+    // 对齐 Magpie `renew` 锁内 `failed` 共享：等锁期间其它调用刚对同一代凭据失败过
+    // （仍在退避窗口内）时直接沿用该结果，不再花同一枚 refresh token。
+    if shared_failure_while_waiting(&account, &current) {
+        return (current, RefreshOutcome::Transient);
+    }
 
     let previous_access_token = current.get("access_token").cloned();
     let Some(rt) = plain_refresh_token(&current) else {
@@ -559,20 +705,22 @@ pub async fn refresh_account_token_with_outcome(account: Value) -> (Value, Refre
     };
 
     let headers = refresh_headers(&current, &rt);
-    // 刷新必须走账号自身档位的域名：把国际版 token 打到国内网关等于登录失效。
+    // 刷新必须走账号自身档位（云托管企业走企业域）：把国际版 token 打到国内网关等于登录失效。
     let url = refresh_url(&current);
-    let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
-    let code = resp.get("code").and_then(Value::as_i64).unwrap_or(-1);
-    let message = resp
-        .get("message")
-        .or_else(|| resp.get("msg"))
-        .and_then(Value::as_str)
-        .unwrap_or("未知错误")
-        .to_string();
-    if code != 0 && code != 200 {
-        if is_definitive_rejection(code, &message) {
+    let (status, _resp_headers, text) =
+        http_request_raw(&url, "POST", Some(json!({})), Some(&headers), None, true).await;
+    let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let body_code = response_code(&body).unwrap_or(0);
+    let is_success =
+        status != 0 && (200..300).contains(&status) && (body_code == 0 || body_code == 200);
+    if !is_success {
+        let failure = parse_refresh_error(status, &text);
+        if is_definitive_rejection(i64::from(status), failure.code, &failure.search_text) {
             current["needs_relogin"] = json!(true);
-            current["needs_relogin_reason"] = json!(format!("刷新失败(code={code}): {message}"));
+            current["needs_relogin_reason"] = json!(format!(
+                "刷新失败(code={}): {}",
+                failure.code, failure.message
+            ));
             if let Some(map) = current.as_object_mut() {
                 for key in ["next_refresh_at", "refresh_failures"] {
                     map.remove(key);
@@ -581,12 +729,15 @@ pub async fn refresh_account_token_with_outcome(account: Value) -> (Value, Refre
             let _ = upsert_account(&current);
             return (current, RefreshOutcome::Rejected);
         }
-        record_transient_failure(&mut current, &format!("刷新失败(code={code}): {message}"));
+        record_transient_failure(
+            &mut current,
+            &format!("刷新失败(code={}): {}", failure.code, failure.message),
+        );
         let _ = upsert_account(&current);
         return (current, RefreshOutcome::Transient);
     }
 
-    let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
+    let data = body.get("data").cloned().unwrap_or_else(|| json!({}));
     let new_at = data
         .get("accessToken")
         .and_then(|v| v.as_str())
@@ -637,6 +788,10 @@ pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
     // 客户端持有的加密信封一代不在这里消费明文 refresh token。
     if client_held(&account) {
         return account;
+    }
+    // 清掉旧版本误写的非 gone 刷新失败标记（连带退避），避免账号一直背着红标或挡住切号。
+    if clear_stale_relogin_mark(&mut account) {
+        let _ = upsert_account(&account);
     }
     // 已经在失败退避窗口里：这次不发请求，旧 token 继续用。
     if backoff_active(&account) {
@@ -712,7 +867,10 @@ pub async fn run_keepalive_cycle() -> Value {
     let accounts = crate::modules::account::load_accounts();
     let total = accounts.len();
     let mut results: Vec<Value> = Vec::new();
-    for acc in accounts {
+    for mut acc in accounts {
+        if clear_stale_relogin_mark(&mut acc) {
+            let _ = upsert_account(&acc);
+        }
         let exp = acc.get("expiresAt").and_then(|v| v.as_i64());
         let stale = keep_days <= 0
             || match exp {
@@ -855,34 +1013,172 @@ mod tests {
         );
     }
 
-    /// 只有服务端明确拒绝才允许判定掉登录：网络错误与限流不能被当成凭据失效。
+    /// 对齐 Magpie 0.2.89 `signInGone` / `unsure.test.mjs`：只有 `invalid_grant` 或
+    /// 带 12153 / HTTP 401 语境的 `revoked` 才算掉登录；12153 本身只代表刷新失败。
     #[test]
     fn only_explicit_rejection_counts_as_signed_out() {
-        // 线上实测：闲置后 refresh token 被服务端吊销。
-        assert!(is_definitive_rejection(
-            12153,
-            "12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)"
-        ));
-        assert!(is_definitive_rejection(12153, "refresh token revoked"));
-        assert!(is_definitive_rejection(400, "invalid_grant"));
-        assert!(is_definitive_rejection(
+        // Magpie unsure.test.mjs 的 GONE 六类样例（status, body code, search text）。
+        for (status, code, text) in [
+            (
+                401,
+                12153,
+                "refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)",
+            ),
+            (
+                401,
+                12153,
+                "12153:refresh token failed:400 Bad Request: invalid_grant: Invalid refresh token",
+            ),
+            (401, 12153, "refresh token failed: Refresh Token Revoked"),
+            (200, 12153, "refresh token revoked"),
+            (401, 10000, "10000:invalid_grant: refresh token revoked"),
+            (401, 401, r#"{"error":"invalid_grant"}"#),
+        ] {
+            assert!(
+                is_definitive_rejection(status, code, text),
+                "应判为掉登录: status={status}, code={code}, text={text}"
+            );
+        }
+
+        // Magpie unsure.test.mjs 的 UNSURE 九类样例 + 历史裸 401 / 传输错误样例（重点是裸 12153 不判死）。
+        for (status, code, text) in [
+            (
+                401,
+                12153,
+                "refresh token failed:idsvc token: context deadline exceeded",
+            ),
+            (
+                500,
+                12153,
+                "refresh token failed:idsvc token: context deadline exceeded",
+            ),
+            (
+                200,
+                12153,
+                "refresh token failed:idsvc token: context deadline exceeded",
+            ),
+            (401, 12153, "error 12153"),
+            (401, 10000, "10000:token format error"),
+            (401, 11001, "refresh token expired"),
+            (200, 11002, "bad refresh"),
+            (403, 11004, "refused"),
+            (
+                401,
+                401,
+                "<html><head><title>401 Authorization Required</title></head></html>",
+            ),
+            (401, 401, "unauthorized"),
+            (400, 400, "invalid_token"),
+            (401, 401, "token invalid"),
+            (-1, -1, "error sending request for url"),
+            (500, 500, "internal server error"),
+            (502, 502, "<html>bad gateway</html>"),
+            (429, 429, "too many requests"),
+            (0, 0, ""),
+        ] {
+            assert!(
+                !is_definitive_rejection(status, code, text),
+                "不应判为掉登录: status={status}, code={code}, text={text}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_refresh_error_keeps_http_status_and_extracts_words() {
+        // 12153 无掉登录词即使在 HTTP 401 下也不判死；status 与 body code 分开保留。
+        let f = parse_refresh_error(401, r#"{"code":12153,"msg":"context deadline exceeded"}"#);
+        assert_eq!(f.code, 12153);
+        assert!(!is_definitive_rejection(401, f.code, &f.search_text));
+        assert!(f.search_text.contains("context deadline exceeded"));
+
+        // {"error":"invalid_grant"} 字符串字段也能捕获 invalid_grant。
+        let f = parse_refresh_error(401, r#"{"error":"invalid_grant"}"#);
+        assert!(is_definitive_rejection(401, f.code, &f.search_text));
+
+        // 字符串业务码 "12153" + revoked 即使在 HTTP 200 下也判掉登录。
+        let f = parse_refresh_error(200, r#"{"code":"12153","msg":"Refresh Token Revoked"}"#);
+        assert_eq!(f.code, 12153);
+        assert!(is_definitive_rejection(200, f.code, &f.search_text));
+
+        // 网关前门 HTML 401（非 JSON 体）→ 未决不判死。
+        let f = parse_refresh_error(
             401,
-            "refresh token failed: refresh token revoked"
-        ));
-        // 裸 401（网关前门拒绝）、invalid_token、格式错误都不是「登录态消失」：
-        // Magpie signInGone 只认 12153 / invalid_grant / 401+refresh token revoked。
-        assert!(!is_definitive_rejection(401, "unauthorized"));
-        assert!(!is_definitive_rejection(400, "invalid_token"));
-        assert!(!is_definitive_rejection(10000, "10000:token format error"));
-        // 瞬时失败：断网、网关错误、限流、空响应。
-        assert!(!is_definitive_rejection(
-            -1,
-            "error sending request for url"
-        ));
-        assert!(!is_definitive_rejection(500, "internal server error"));
-        assert!(!is_definitive_rejection(502, "<html>bad gateway</html>"));
-        assert!(!is_definitive_rejection(429, "too many requests"));
-        assert!(!is_definitive_rejection(0, ""));
+            "<html><head><title>401 Authorization Required</title></head></html>",
+        );
+        assert_eq!(f.code, 401);
+        assert!(!is_definitive_rejection(401, f.code, &f.search_text));
+
+        // 传输错误（http_request_raw 返回 status=0）→ code=-1，绝不判死。
+        let f = parse_refresh_error(0, "error sending request: timed out");
+        assert_eq!(f.code, -1);
+        assert!(!is_definitive_rejection(0, f.code, &f.search_text));
+    }
+
+    #[test]
+    fn stale_relogin_marks_clear_only_non_gone_refresh_rejections() {
+        let mut a = json!({
+            "access_token": "at", "refresh_token": "rt",
+            "needs_relogin": true,
+            "needs_relogin_reason": "刷新失败(code=12153): refresh token failed:idsvc token: context deadline exceeded",
+            "refresh_failures": 3,
+            "next_refresh_at": now_ms() + 600_000,
+        });
+        assert!(is_stale_relogin_mark(&a));
+        assert!(clear_stale_relogin_mark(&mut a));
+        assert!(a.get("needs_relogin").is_none());
+        assert!(a.get("needs_relogin_reason").is_none());
+        assert!(a.get("refresh_failures").is_none());
+        assert!(!backoff_active(&a));
+
+        // 真 gone 标记（含 invalid_grant / revoked）→ 保留。
+        for reason in [
+            "刷新失败(code=12153): refresh token revoked",
+            "刷新失败(code=10000): invalid_grant: Invalid refresh token",
+        ] {
+            let m = json!({"needs_relogin": true, "needs_relogin_reason": reason});
+            assert!(!is_stale_relogin_mark(&m));
+        }
+
+        // 结构性标记（缺 refresh token / 信封态）→ 保留。
+        for reason in [
+            "缺少 refresh token，无法刷新，需重新登录",
+            "该账号凭据为 WorkBuddy 加密信封态，无法由本应用续期",
+        ] {
+            let m = json!({"needs_relogin": true, "needs_relogin_reason": reason});
+            assert!(!is_stale_relogin_mark(&m));
+        }
+    }
+
+    #[test]
+    fn refresh_url_uses_cloud_hosted_endpoint_for_enterprise_domain() {
+        assert_eq!(
+            refresh_url(&json!({"uid": "u", "domain": "team.sso.copilot.tencent.com"})),
+            "https://team.sso.copilot.tencent.com/v2/plugin/auth/token/refresh"
+        );
+        assert_eq!(
+            refresh_url(&json!({"uid": "u", "domain": "tencent.sso.copilot.tencent.com"})),
+            crate::modules::variant::WbVariant::Cn
+                .api_endpoint()
+                .to_string()
+                + "/v2/plugin/auth/token/refresh"
+        );
+    }
+
+    #[test]
+    fn shared_failure_while_waiting_only_shares_new_failures() {
+        let before = json!({"refresh_failures": 2});
+        // 手动刷新 / 保活刚读库：计数未变，即使库里有退避也不拦截。
+        let mut current = before.clone();
+        current["next_refresh_at"] = json!(now_ms() + 60_000);
+        assert!(!shared_failure_while_waiting(&before, &current));
+
+        // 等锁期间另一个并发调用刚失败了一次：计数 +1 且仍在退避窗口 → 共享该失败。
+        current["refresh_failures"] = json!(3);
+        assert!(shared_failure_while_waiting(&before, &current));
+
+        // 已过期出退避窗口（失败很早以前）→ 不共享。
+        current["next_refresh_at"] = json!(now_ms() - 1000);
+        assert!(!shared_failure_while_waiting(&before, &current));
     }
 
     /// 客户端持有最新一代（client_auth 信封）的账号不得再拿明文 refresh token 去刷新。

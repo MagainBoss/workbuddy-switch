@@ -88,11 +88,11 @@ const PLUGIN_HOST_DIR: &str = "VSCode";
 /// 定位不到插件日志根。
 const PLUGIN_LOGS_DIR: &str = "Logs";
 
-/// 插件日志里的登录态标记：`… Pushing config to all targets, currentUid: <uuid>, …`。
+/// 插件日志里的登录态标记之一：`… Pushing config to all targets, currentUid: <uuid>, …`。
 ///
-/// 插件没有 CLI / IDE 那样的「鉴权变更」行，这是它日志里**唯一**带完整账号 uid 的形态；
-/// 未登录时值为 `unknown`（见 `auth_uid` 的哨兵过滤）。marker 带尾随空格：`field_after`
-/// 以空格为分隔符，不带空格取到的值是空串。
+/// 扩展 5.1.46889733 本机实测：2026-12-25 之前该标记稳定出现，之后转为
+/// `Session restored … uid: <uuid>` 与 `MsgCenter … identity={"uid":…}`（见 `plugin_auth_uid`）；
+/// 未登录时 `currentUid` 值为 `unknown`。marker 带尾随空格：`field_after` 以空格为分隔符。
 const PLUGIN_UID_MARKER: &str = "currentUid: ";
 
 /// 插件自己的限额行载体（判据见 `plugin_quota_line_has_identity`）。
@@ -1114,16 +1114,56 @@ fn known_model(value: &str) -> bool {
     !value.is_empty() && !MODEL_UNKNOWN.contains(&value)
 }
 
+/// 插件日志里的 uid 形态校验：过滤 `StreamParser` 工具参数回显里的 `currentUid: .*?`
+/// 之类的正则/模板片段，避免污染「事件前最近一次 uid」。
+fn is_valid_plugin_uid(value: &str) -> bool {
+    let v = value.trim();
+    v.len() >= 8
+        && v.len() <= 128
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !v.eq_ignore_ascii_case("unknown")
+        && !v.eq_ignore_ascii_case("none")
+}
+
+/// 插件鉴权行的账号 uid（5.1.46889733 本机日志实测）。
+///
+/// 扩展 5.1 自 2026-12-25 起不再输出 `Pushing config … currentUid: <uid>`；稳定存在的有：
+/// - `[PluginSecretStorage] Session restored from secret storage. uid: <uid>` /
+///   `Session restored from the IDE account. uid: <uid>`；
+/// - 每 ~30s 一次的 `[MsgCenter] summary resp: … identity={"uid":"<uid>",…}`；
+/// - 旧版 `Pushing config to all targets, currentUid: <uid>`。
+fn plugin_auth_uid(line: &str) -> Option<&str> {
+    if line.contains(PLUGIN_UID_MARKER) {
+        if let Some(uid) = field_after(line, PLUGIN_UID_MARKER).filter(|u| is_valid_plugin_uid(u)) {
+            return Some(uid);
+        }
+    }
+    if line.contains("Session restored") {
+        if let Some(uid) = field_after(line, "uid: ").filter(|u| is_valid_plugin_uid(u)) {
+            return Some(uid);
+        }
+    }
+    if line.contains("identity=") {
+        if let Some(uid) = json_field(line, "uid").filter(|u| is_valid_plugin_uid(u)) {
+            return Some(uid);
+        }
+    }
+    None
+}
+
 /// 鉴权行给出的账号 uid（顺序扫描时维护「事件前最近一次」）。
 ///
 /// `uid=none` / `currentUid: unknown` 是「无会话 / 未登录」的哨兵值，必须忽略。
 fn auth_uid(line: &str, auth: AuthMarker) -> Option<&str> {
+    if auth == AuthMarker::PluginCurrentUid {
+        return plugin_auth_uid(line);
+    }
     let (marker, field) = match auth {
         AuthMarker::None => return None,
         AuthMarker::AuthDoInitProbe => (CLI_AUTH_MARKER, "uid="),
         AuthMarker::AuthSessionChanged => (IDE_AUTH_MARKER, "uid="),
-        // 插件：`… Pushing config to all targets, currentUid: <uuid>, …`
-        AuthMarker::PluginCurrentUid => (PLUGIN_UID_MARKER, PLUGIN_UID_MARKER),
+        AuthMarker::PluginCurrentUid => return None,
     };
     if !line.contains(marker) {
         return None;
@@ -1569,9 +1609,16 @@ struct ScanRoots {
 
 impl ScanRoots {
     fn real() -> Self {
-        let mut hook_sources = Vec::new();
+        let mut hook_sources: Vec<(ScanSource, PathBuf, PathBuf)> = Vec::new();
         for variant in WbVariant::ALL {
             let root = variant.data_root();
+            // `WORKBUDDY_CONFIG_DIR` 是客户端两档共读的变量：被重定向到同一数据根时只扫一次。
+            if hook_sources
+                .iter()
+                .any(|(_, existing, _)| *existing == root)
+            {
+                continue;
+            }
             hook_sources.push((
                 ScanSource::WorkBuddy(variant),
                 root.clone(),
@@ -3761,5 +3808,82 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn plugin_auth_uid_supports_5_1_markers_and_rejects_echo_values() {
+        let restored = format!(
+            "[2026/12/28 19:13:00.044] [Info] [PluginSecretStorage]  Session restored from secret storage. uid: {UID_A}"
+        );
+        assert_eq!(
+            auth_uid(&restored, AuthMarker::PluginCurrentUid),
+            Some(UID_A)
+        );
+
+        let ide_restored = format!(
+            "[2026/12/28 19:13:00.044] [Info] [PluginSecretStorage]  Session restored from the IDE account. uid: {UID_B}"
+        );
+        assert_eq!(
+            auth_uid(&ide_restored, AuthMarker::PluginCurrentUid),
+            Some(UID_B)
+        );
+
+        let msg_center = format!(
+            "[2026/12/28 19:13:30.010] [Info] [MsgCenter] summary resp: total=0 pending_popup=0 unicast_total=0 poll_interval=30s identity={{\"uid\":\"{UID_A}\",\"tenant_id\":\"personal\"}}"
+        );
+        assert_eq!(
+            auth_uid(&msg_center, AuthMarker::PluginCurrentUid),
+            Some(UID_A)
+        );
+
+        let legacy_push = format!(
+            "[2026/12/24 10:00:00.000] [Info] [ProductConfigChangedNotifier] Pushing config to all targets, currentUid: {UID_B}, instance: x"
+        );
+        assert_eq!(
+            auth_uid(&legacy_push, AuthMarker::PluginCurrentUid),
+            Some(UID_B)
+        );
+
+        // 工具参数回显里的正则 pattern（5.1 日志实测）：绝不能把 `.*?` 当成 uid。
+        let echo = "[2026/12/28 18:56:02.043] [Info] [StreamParser]  参数解析完成: call_1 - 参数: pattern - 值: currentUid: .*?,";
+        assert_eq!(auth_uid(echo, AuthMarker::PluginCurrentUid), None);
+        assert_eq!(
+            auth_uid("… currentUid: unknown, x", AuthMarker::PluginCurrentUid),
+            None
+        );
+        assert_eq!(
+            auth_uid("… currentUid: none, x", AuthMarker::PluginCurrentUid),
+            None
+        );
+    }
+
+    #[test]
+    fn plugin_scan_keeps_last_good_uid_across_echo_lines() {
+        let quota = |clock: &str| {
+            format!(
+                "[{clock}] [Info] [BaseAgent:craft]  notifyStepError responseBody: \"{{\\\"code\\\":6004,\\\"msg\\\":\\\"您的使用量已超出频率限制，将在 2026-12-28 18:00:43 UTC+8 重置\\\"}}\""
+            )
+        };
+        let text = format!(
+            "[2026/12/28 10:00:00.000] [Info] [PluginSecretStorage] Session restored from secret storage. uid: {UID_A}\n\
+             [2026/12/28 10:01:00.000] [Info] [StreamParser] 参数: pattern - 值: currentUid: .*?,\n\
+             {}\n\
+             [2026/12/28 10:03:00.000] [Info] [MsgCenter] summary resp: identity={{\"uid\":\"{UID_B}\",\"tenant_id\":\"personal\"}}\n\
+             {}\n",
+            quota("2026/12/28 10:02:00.000"),
+            quota("2026/12/28 10:04:00.000"),
+        );
+        let hits = scan_text(&text, LogFormat::Plugin, AuthMarker::PluginCurrentUid);
+        assert_eq!(hits.len(), 2, "两行真实限额都应解析为事件");
+        assert_eq!(
+            hits[0].uid.as_deref(),
+            Some(UID_A),
+            "回显行不得污染事件前的 uid"
+        );
+        assert_eq!(
+            hits[1].uid.as_deref(),
+            Some(UID_B),
+            "MsgCenter 身份行应更新当前 uid"
+        );
     }
 }

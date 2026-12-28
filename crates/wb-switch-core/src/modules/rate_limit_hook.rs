@@ -227,9 +227,10 @@ impl HookLayout {
         Self::from_targets(store, targets)
     }
 
-    /// 生产布局：三处客户端配置目录遵循 `WORKBUDDY_CONFIG_DIR` / `WORKBUDDY_AI_CONFIG_DIR`
-    /// / `CODEBUDDY_CONFIG_DIR` 与档位规则（默认 `~/.workbuddy`、`~/.workbuddy-ai`），
-    /// 其余状态仍在本工具数据目录。
+    /// 生产布局：三处客户端配置目录遵循 `WORKBUDDY_CONFIG_DIR` / `CODEBUDDY_CONFIG_DIR`
+    /// 与档位默认规则（默认 `~/.workbuddy`、`~/.workbuddy-ai`）。两档同时重定向到同一
+    /// 目录（`WORKBUDDY_CONFIG_DIR` 是客户端两档共读的变量）时按 `settings.json` 去重，
+    /// 避免对同一配置文件重复注册。其余状态仍在本工具数据目录。
     fn default_layout() -> Self {
         let store = config::store_dir();
         let roots = [
@@ -246,14 +247,18 @@ impl HookLayout {
                 crate::modules::variant::WbVariant::Ai.data_root(),
             ),
         ];
-        let targets = roots
-            .into_iter()
-            .map(|(label, data_root)| HookTarget {
+        let mut targets: Vec<HookTarget> = Vec::with_capacity(roots.len());
+        for (label, data_root) in roots {
+            let settings = data_root.join(SETTINGS_FILE_NAME);
+            if targets.iter().any(|target| target.settings == settings) {
+                continue;
+            }
+            targets.push(HookTarget {
                 label,
-                settings: data_root.join(SETTINGS_FILE_NAME),
+                settings,
                 data_root,
-            })
-            .collect();
+            });
+        }
         Self::from_targets(store, targets)
     }
 
