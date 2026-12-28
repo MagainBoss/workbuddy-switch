@@ -1,4 +1,4 @@
-name: build
+name: Release
 
 on:
   push:
@@ -6,19 +6,23 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 # 同一 tag 被重复推送 / 手动重跑时不要并发写同一个 Release：
 # 两个 run 同时上传同名资产，会互相覆盖或报 422。
 # 不取消进行中的构建——发版任务跑到一半被打断只会留下半套资产。
 concurrency:
-  group: build-${{ github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   build:
-    name: win-x64
+    name: build (windows)
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -41,6 +45,19 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-
+
+      - name: Verify tag matches manifest version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER=$(grep '^version' src-tauri/Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
+          CONF_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          PKG_VER=$(node -p "require('./package.json').version")
+          if [ "$VER" != "$CARGO_VER" ] || [ "$VER" != "$CONF_VER" ] || [ "$VER" != "$PKG_VER" ]; then
+            echo "error: tag v$VER 与版本文件不一致 (Cargo.toml=$CARGO_VER, tauri.conf.json=$CONF_VER, package.json=$PKG_VER)" >&2
+            exit 1
+          fi
 
       - name: Build frontend
         shell: bash
@@ -113,6 +130,9 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_APP != 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -129,4 +149,5 @@ jobs:
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: artifacts/*

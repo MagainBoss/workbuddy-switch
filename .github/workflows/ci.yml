@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".codebuddy/**"
+      - ".workbuddy/**"
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一分支/PR 有新提交时取消旧 run，避免排队浪费
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: verify (windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend (tsc + vite)
+        run: npm run build
+
+      - name: Frontend tests
+        run: npm test
+
+      - name: Stub companion runtime binary
+        shell: bash
+        run: |
+          mkdir -p src-tauri/binaries
+          triple=$(rustc -vV | sed -n 's/^host: //p')
+          touch "src-tauri/binaries/wb-agent-runtime-${triple}.exe"
+
+      - name: Check formatting
+        run: cargo fmt --check -p wb-switch-core -p wb-switch-rust
+
+      - name: Clippy (core)
+        run: cargo clippy -p wb-switch-core --all-targets --no-deps -- -D warnings
+
+      - name: Clippy (desktop)
+        run: cargo clippy -p wb-switch-rust --all-targets --no-deps -- -D warnings
+
+      - name: Core tests
+        run: cargo test -p wb-switch-core
+
+      - name: Desktop tests
+        run: cargo test -p wb-switch-rust
