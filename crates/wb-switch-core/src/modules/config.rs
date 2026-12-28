@@ -1904,44 +1904,78 @@ mod tests {
 
     #[test]
     fn env_config_dir_strips_wrapping_quotes_like_client() {
-        let home = PathBuf::from("/home/tester");
+        // Windows 的 is_absolute 要求带盘符或 UNC 前缀，/custom 只是 rooted 不是 absolute。
+        let home = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\tester")
+        } else {
+            PathBuf::from("/home/tester")
+        };
+        let p1 = if cfg!(windows) {
+            r"C:\custom\wb"
+        } else {
+            "/custom/wb"
+        };
+        let p2 = if cfg!(windows) {
+            r"C:\custom\wb2"
+        } else {
+            "/custom/wb2"
+        };
+        let p3 = if cfg!(windows) {
+            r"C:\custom\wb3"
+        } else {
+            "/custom/wb3"
+        };
         assert_eq!(
-            env_config_dir_from(Some(std::ffi::OsString::from(r#""/custom/wb""#)), &home),
-            Some(PathBuf::from("/custom/wb"))
+            env_config_dir_from(Some(std::ffi::OsString::from(format!("\"{p1}\""))), &home),
+            Some(PathBuf::from(p1))
         );
         assert_eq!(
-            env_config_dir_from(Some(std::ffi::OsString::from("  '/custom/wb2'  ")), &home),
-            Some(PathBuf::from("/custom/wb2"))
+            env_config_dir_from(Some(std::ffi::OsString::from(format!("  '{p2}'  "))), &home),
+            Some(PathBuf::from(p2))
         );
         assert_eq!(
-            env_config_dir_from(Some(std::ffi::OsString::from(r#""'/custom/wb3'""#)), &home),
-            Some(PathBuf::from("/custom/wb3"))
+            env_config_dir_from(Some(std::ffi::OsString::from(format!("\"'{p3}'\""))), &home),
+            Some(PathBuf::from(p3))
         );
     }
 
     #[test]
     fn client_config_dir_from_follows_workbuddy_then_codebuddy_priority() {
-        let home = PathBuf::from("/home/tester");
+        let home = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\tester")
+        } else {
+            PathBuf::from("/home/tester")
+        };
+        let d1 = if cfg!(windows) {
+            r"C:\dir\wb"
+        } else {
+            "/dir/wb"
+        };
+        let d2 = if cfg!(windows) {
+            r"C:\dir\cb"
+        } else {
+            "/dir/cb"
+        };
         assert_eq!(
             client_config_dir_from(
-                Some(std::ffi::OsString::from("/dir/wb")),
-                Some(std::ffi::OsString::from("/dir/cb")),
+                Some(std::ffi::OsString::from(d1)),
+                Some(std::ffi::OsString::from(d2)),
                 &home,
             ),
-            Some(PathBuf::from("/dir/wb"))
+            Some(PathBuf::from(d1))
         );
         assert_eq!(
-            client_config_dir_from(None, Some(std::ffi::OsString::from("/dir/cb")), &home),
-            Some(PathBuf::from("/dir/cb"))
+            client_config_dir_from(None, Some(std::ffi::OsString::from(d2)), &home),
+            Some(PathBuf::from(d2))
         );
         // WORKBUDDY_CONFIG_DIR 为相对路径（无效）时回落 CODEBUDDY_CONFIG_DIR 的有效绝对路径。
         assert_eq!(
             client_config_dir_from(
                 Some(std::ffi::OsString::from("relative")),
-                Some(std::ffi::OsString::from("/dir/cb")),
+                Some(std::ffi::OsString::from(d2)),
                 &home,
             ),
-            Some(PathBuf::from("/dir/cb"))
+            Some(PathBuf::from(d2))
         );
         assert_eq!(client_config_dir_from(None, None, &home), None);
     }
